@@ -1,0 +1,11 @@
+{
+  "name": "pulse-ai-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Pulse trio (PulseCare · PulseLingo · PulseMiles) shared Cloudflare Workers AI proxy — zero runtime dependencies.",
+  "scripts": {
+    "check": "node --check src/index.js && node --check worker-single.js && node tests/verify_worker.mjs",
+    "test": "node tests/verify_worker.mjs"
+  }
+}

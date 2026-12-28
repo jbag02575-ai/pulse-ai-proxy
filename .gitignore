@@ -1,0 +1,14 @@
+# 비밀·로컬 설정 — 절대 커밋 금지
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+
+# Wrangler 로컬 상태
+.wrangler/
+node_modules/
+
+# 잡다한 로그·OS 파일
+*.log
+.DS_Store
+Thumbs.db

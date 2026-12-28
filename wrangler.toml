@@ -1,0 +1,30 @@
+# Pulse 공용 AI 프록시 — Cloudflare Workers 설정
+# · 비밀(GEMINI_API_KEY)은 여기 쓰지 않는다. `wrangler secret put GEMINI_API_KEY` 또는
+#   Cloudflare Dashboard → Worker → Settings → Variables and Secrets (Secret) 로만 넣는다.
+
+name = "pulse-ai-proxy"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[vars]
+FIREBASE_PROJECT_ID = "pulsecare-db8a5"
+# 기본: 가장 저렴하고 빠른 무료 등급 호환 모델. "gemini-3.8-flash" 로 바꿔도 코드 수정 필요 없음.
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+# AI_USAGE_KV 바인딩이 있을 때만 적용된다 (없으면 stateless 모드).
+DAILY_LIMIT_PER_UID = "30"
+GLOBAL_DAILY_LIMIT = "2000"
+# 브라우저(pulse-admin 등)용 추가 CORS origin — 쉼표로 구분. 기본값은
+# https://jbag02575-ai.github.io · https://pulsecare-db8a5.web.app · https://pulsecare-db8a5.firebaseapp.com
+# ALLOWED_ORIGINS = "https://example.pages.dev"
+
+# ── 선택: 일일 사용량 한도용 KV 네임스페이스 ──────────────────────────────────
+# 만드는 법: Cloudflare Dashboard → Storage & Databases → KV → Create namespace
+#            (이름 예: pulse-ai-usage) → Worker → Settings → Bindings 에서
+#            Variable name = AI_USAGE_KV 로 연결.
+# 또는 wrangler:
+#   wrangler kv namespace create AI_USAGE_KV
+#   → 출력된 id 를 아래에 붙인다.
+# [[kv_namespaces]]
+# binding = "AI_USAGE_KV"
+# id = "<your-kv-namespace-id>"

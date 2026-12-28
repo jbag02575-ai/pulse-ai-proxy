@@ -1,0 +1,1263 @@
+#!/usr/bin/env node
+/**
+ * Pulse 공용 AI 프록시 — 자동 검증 스크립트 (외부 의존성 0개 · `node tests/verify_worker.mjs`)
+ * ────────────────────────────────────────────────────────────────────────────
+ * · 실제 RSA-2048 키를 Web Crypto 로 생성해 진짜 RS256 Firebase ID 토큰을 서명합니다.
+ *   (valid · expired · wrong aud/iss · tampered · forged kid · alg none 등)
+ * · fetch 를 스텁해서 JWKS · Firestore admin_vip · Gemini API 를 가로챕니다.
+ * · MockKV 로 일일 사용량 한도(KV)를 검증합니다.
+ * · worker-single.js 바이트 일치 · 정적 비밀/트래커 스캔까지 확인합니다.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import worker from "../src/index.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+
+const PROJECT_ID = "pulsecare-db8a5";
+const JWKS_URL =
+  "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+const TEST_API_KEY = "TEST_FAKE_KEY_do_not_use_1234567890";
+const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 결과 집계
+// ─────────────────────────────────────────────────────────────────────────────
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+function section(title) {
+  console.log(`\n■ ${title}`);
+}
+
+function check(name, condition, detail = "") {
+  if (condition) {
+    passed += 1;
+    console.log(`  ✔ ${name}`);
+  } else {
+    failed += 1;
+    failures.push({ name, detail });
+    console.log(`  ✘ ${name}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+
+function eq(name, actual, expected) {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  check(name, ok, ok ? "" : `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+}
+
+async function group(title, fn) {
+  section(title);
+  try {
+    await fn();
+  } catch (err) {
+    failed += 1;
+    failures.push({ name: title, detail: err?.stack || String(err) });
+    console.log(`  ✘ ${title} threw: ${err?.stack || err}`);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RSA 키 · JWT 서명
+// ─────────────────────────────────────────────────────────────────────────────
+
+const algo = { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" };
+const keyPair = await crypto.subtle.generateKey(algo, true, ["sign", "verify"]);
+const roguePair = await crypto.subtle.generateKey(algo, true, ["sign", "verify"]);
+const mainPubJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+const roguePubJwk = await crypto.subtle.exportKey("jwk", roguePair.publicKey);
+const KID = "kid-main-2026";
+
+const enc = new TextEncoder();
+
+function b64url(bytes) {
+  return Buffer.from(bytes).toString("base64url");
+}
+
+async function signJwt(claims, { kid = KID, alg = "RS256", privateKey = keyPair.privateKey, headerExtra = {} } = {}) {
+  const header = { alg, typ: "JWT", kid, ...headerExtra };
+  const h = b64url(enc.encode(JSON.stringify(header)));
+  const p = b64url(enc.encode(JSON.stringify(claims)));
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", privateKey, enc.encode(`${h}.${p}`));
+  return `${h}.${p}.${b64url(new Uint8Array(sig))}`;
+}
+
+function baseClaims(uid, overrides = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    iss: `https://securetoken.google.com/${PROJECT_ID}`,
+    aud: PROJECT_ID,
+    auth_time: now - 120,
+    user_id: uid,
+    sub: uid,
+    iat: now - 60,
+    exp: now + 3600,
+    firebase: { sign_in_provider: "anonymous", identities: {} },
+    ...overrides,
+  };
+}
+
+async function tokenFor(uid, overrides = {}) {
+  return signJwt(baseClaims(uid, overrides));
+}
+
+function tamperPayload(token) {
+  const [h, p, s] = token.split(".");
+  const payload = JSON.parse(Buffer.from(p, "base64url").toString("utf8"));
+  payload.sub = "uid_attacker";
+  payload.user_id = "uid_attacker";
+  const p2 = b64url(enc.encode(JSON.stringify(payload)));
+  return `${h}.${p2}.${s}`;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Mock KV · Mock fetch (JWKS / Firestore / Gemini)
+// ─────────────────────────────────────────────────────────────────────────────
+
+class MockKV {
+  constructor(initial = {}) {
+    this.store = new Map(Object.entries(initial));
+    this.puts = [];
+  }
+
+  async get(key) {
+    return this.store.has(key) ? this.store.get(key) : null;
+  }
+
+  async put(key, value, opts) {
+    this.puts.push({ key, value, opts });
+    this.store.set(key, value);
+  }
+
+  async delete(key) {
+    this.store.delete(key);
+  }
+}
+
+const calls = { jwks: 0, firestore: [], gemini: [] };
+const mockState = {
+  jwks: { keys: [] },
+  jwksStatus: 200,
+  jwksCacheControl: "public, max-age=3600",
+  firestoreDocs: new Map(),
+  geminiHandler: null,
+  unexpectedRequests: [],
+};
+
+function resetMocks() {
+  calls.jwks = 0;
+  calls.firestore = [];
+  calls.gemini = [];
+  mockState.firestoreDocs = new Map();
+  mockState.geminiHandler = () => geminiText("{}");
+  mockState.unexpectedRequests = [];
+  mockState.jwksStatus = 200;
+  mockState.jwksCacheControl = "public, max-age=3600";
+  mockState.jwks = {
+    keys: [{ kty: "RSA", kid: KID, use: "sig", alg: "RS256", n: mainPubJwk.n, e: mainPubJwk.e }],
+  };
+}
+
+function firestoreFields(obj) {
+  const fields = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === null || v === undefined) fields[k] = { nullValue: null };
+    else if (typeof v === "boolean") fields[k] = { booleanValue: v };
+    else if (typeof v === "number") {
+      fields[k] = Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+    } else if (typeof v === "string" && v.startsWith("TS:")) fields[k] = { timestampValue: v.slice(3) };
+    else if (typeof v === "string") fields[k] = { stringValue: v };
+  }
+  return fields;
+}
+
+function putDoc(uid, obj) {
+  mockState.firestoreDocs.set(uid, firestoreFields(obj));
+}
+
+function putRawDoc(uid, raw) {
+  mockState.firestoreDocs.set(uid, raw);
+}
+
+function geminiText(text, { status = 200 } = {}) {
+  return new Response(
+    JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: "STOP" }] }),
+    { status, headers: { "content-type": "application/json" } },
+  );
+}
+
+function geminiRaw(payload, { status = 200 } = {}) {
+  return new Response(typeof payload === "string" ? payload : JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+globalThis.fetch = async (input, init = {}) => {
+  const url = typeof input === "string" ? input : input.url;
+  const method = (init.method || "GET").toUpperCase();
+  const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+
+  if (url === JWKS_URL) {
+    calls.jwks += 1;
+    if (mockState.jwksStatus !== 200) return new Response("err", { status: mockState.jwksStatus });
+    return new Response(JSON.stringify(mockState.jwks), {
+      status: 200,
+      headers: { "content-type": "application/json", "cache-control": mockState.jwksCacheControl },
+    });
+  }
+
+  if (url.startsWith("https://firestore.googleapis.com/v1/projects/")) {
+    calls.firestore.push({ url, method, headers: Object.fromEntries(headers.entries()) });
+    const match = /\/documents\/admin_vip\/([^/?]+)/.exec(url);
+    const uid = match ? decodeURIComponent(match[1]) : "";
+    const doc = mockState.firestoreDocs.get(uid);
+    if (doc === "ERROR500") return new Response(JSON.stringify({ error: { code: 500 } }), { status: 500 });
+    if (doc === "ERROR401") return new Response("{}", { status: 401 });
+    if (doc === "ERROR403") return new Response("{}", { status: 403 });
+    if (!doc) {
+      return new Response(JSON.stringify({ error: { code: 404, message: "Document not found" } }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        name: `projects/${PROJECT_ID}/databases/(default)/documents/admin_vip/${uid}`,
+        fields: doc,
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }
+
+  if (url.startsWith("https://generativelanguage.googleapis.com/")) {
+    calls.gemini.push({
+      url,
+      method,
+      headers: Object.fromEntries(headers.entries()),
+      body: JSON.parse(init.body),
+      hasSignal: Boolean(init.signal),
+    });
+    return mockState.geminiHandler({ url, headers, body: init.body });
+  }
+
+  mockState.unexpectedRequests.push(url);
+  throw new Error(`Unexpected fetch in test: ${url}`);
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 호출 헬퍼 · 공통 픽스처
+// ─────────────────────────────────────────────────────────────────────────────
+
+function baseEnv(overrides = {}) {
+  return {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    GEMINI_MODEL: "gemini-3.5-flash-lite",
+    GEMINI_API_KEY: TEST_API_KEY,
+    DAILY_LIMIT_PER_UID: "3",
+    GLOBAL_DAILY_LIMIT: "10",
+    ...overrides,
+  };
+}
+
+async function call(pathname, { method = "GET", token, body, headers = {}, env = baseEnv(), origin } = {}) {
+  const init = { method, headers: { ...headers } };
+  if (origin) init.headers.origin = origin;
+  if (token) init.headers.authorization = `Bearer ${token}`;
+  if (body !== undefined) {
+    init.body = typeof body === "string" ? body : JSON.stringify(body);
+    if (!init.headers["content-type"]) init.headers["content-type"] = "application/json";
+  }
+  const req = new Request(`https://pulse-ai-proxy.test.workers.dev${pathname}`, init);
+  const res = await worker.fetch(req, env, { waitUntil() {}, passThroughOnException() {} });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    /* not JSON */
+  }
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+function kstDay(ms = Date.now()) {
+  return new Date(ms + KST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+const futureIso = new Date(Date.now() + 7 * 86400000).toISOString();
+const pastIso = new Date(Date.now() - 60000).toISOString();
+
+const CARE_BODY = {
+  lang: "ko",
+  device: "Galaxy S24",
+  batteryPct: 78,
+  healthPct: 86,
+  tempC: 37.2,
+  cycleCount: 412,
+  chargeWatts: 25,
+  symptom: "충전이 평소보다 느리고 발열이 있어요",
+  extra: "최근 앱 업데이트 후",
+};
+
+const LINGO_BODY = {
+  text: "おはようございます、今日もよろしくお願いします。",
+  sourceLang: "ja",
+  targetLang: "ko",
+  tone: "NATURAL",
+  context: "직장 동료",
+};
+
+const MILES_BODY = {
+  lang: "en",
+  vehicle: "2019 Honda Civic 1.5T",
+  mileage: 68420,
+  fuelUnit: "MPG",
+  recentLogs: ["2026-12-20 fill 11.2 gal, 312 mi", "2026-12-27 fill 10.8 gal, 268 mi"],
+  symptom: "Squealing noise when braking at low speed",
+};
+
+const CARE_OUTPUT = {
+  summary: "배터리 상태는 양호하지만 충전 속도가 느려지고 있어요.",
+  causes: ["고온 보호로 충전 속도 제한", "충전기·케이블 접촉 불량", "백그라운드 앱의 배터리 사용"],
+  actions: ["충전기를 바꿔 시도", "온도를 35°C 아래로 낮춘 뒤 충전", "배터리 사용량 상위 앱 확인"],
+  caution: "배터리가 부풀거나 연기가 나면 즉시 충전을 멈추세요.",
+};
+
+const LINGO_OUTPUT = {
+  translation: "좋은 아침입니다, 오늘도 잘 부탁드립니다.",
+  toneNote: "자연스러운 해요체로 옮겼어요.",
+};
+
+const MILES_OUTPUT = {
+  summary: "저속 제동 시 끽끽거리는 소리는 브레이크 패드 마모의 흔한 신호예요.",
+  urgency: "HIGH",
+  causes: ["브레이크 패드 마모", "로터 표면 녹/먼지", "패드와 로터 사이 이물질"],
+  checks: ["패드 두께를 점검하세요", "제동 시 진동 여부를 확인하세요"],
+  costHint: "패드 교체 $150–$350 (견적 기준, estimate only).",
+};
+
+const noStack = (body) => Boolean(body) && typeof body === "object" && !("stack" in body);
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1) 정적 검사 · 패키징
+// ═════════════════════════════════════════════════════════════════════════════
+
+resetMocks();
+
+await group("1. Static packaging · secret & tracker scan", () => {
+  const srcPath = path.join(ROOT, "src", "index.js");
+  const singlePath = path.join(ROOT, "worker-single.js");
+  const src = fs.readFileSync(srcPath, "utf8");
+  const single = fs.readFileSync(singlePath, "utf8");
+
+  check("src/index.js exists & non-trivial", src.length > 5000, `${src.length} bytes`);
+  check("worker-single.js exists & non-trivial", single.length > 5000, `${single.length} bytes`);
+  check(
+    "worker-single.js matches src/index.js byte-for-byte",
+    Buffer.compare(fs.readFileSync(srcPath), fs.readFileSync(singlePath)) === 0,
+    `src=${fs.statSync(srcPath).size}B single=${fs.statSync(singlePath).size}B`,
+  );
+  check("worker default export has fetch()", typeof worker?.fetch === "function");
+  check("worker source has zero import statements (zero runtime deps)", !/^\s*import\s+/m.test(src));
+  check("worker source has no eval / new Function", !/\beval\s*\(/.test(src) && !/new\s+Function\s*\(/.test(src));
+
+  const filesToScan = [
+    "src/index.js",
+    "worker-single.js",
+    "wrangler.toml",
+    ".github/workflows/deploy-worker.yml",
+    "README_DEPLOY.md",
+    "package.json",
+    ".gitignore",
+    "tests/verify_worker.mjs",
+  ];
+
+  // 패턴은 문자열 결합으로 만들어 테스트 파일 스스로가 매칭되지 않게 한다.
+  const secretPatterns = [
+    { name: "Google API key (AI…)", re: new RegExp("A" + "Iza[0-9A-Za-z_-]{35}") },
+    { name: "PEM private key", re: new RegExp("-----BEGIN [A-Z ]*PRIV" + "ATE KEY-----") },
+    { name: "GitHub token ghp_", re: new RegExp("gh" + "p_[A-Za-z0-9]{20,}") },
+    { name: "GitHub fine-grained PAT", re: new RegExp("github_" + "pat_[A-Za-z0-9_]{20,}") },
+    { name: "OpenAI-style sk- key", re: new RegExp("s" + "k-[A-Za-z0-9]{20,}") },
+    { name: "Slack token", re: new RegExp("x" + "ox[baprs]-[A-Za-z0-9-]{10,}") },
+    { name: "AWS access key id", re: new RegExp("AK" + "IA[0-9A-Z]{16}") },
+  ];
+
+  for (const { name, re } of secretPatterns) {
+    const hits = filesToScan.filter((f) => re.test(fs.readFileSync(path.join(ROOT, f), "utf8")));
+    check(`no ${name} in shipped files`, hits.length === 0, hits.join(", "));
+  }
+
+  const trackerPattern = new RegExp(
+    [
+      "google-" + "analytics\\.com",
+      "googletag" + "manager\\.com",
+      "double" + "click\\.net",
+      "adsby" + "google",
+      "facebook\\.net/.*fbev" + "ents",
+      "hot" + "jar",
+      "mix" + "panel",
+      "ampli" + "tude\\.com",
+    ].join("|"),
+    "i",
+  );
+  const trackerHits = filesToScan.filter((f) => trackerPattern.test(fs.readFileSync(path.join(ROOT, f), "utf8")));
+  check("no tracker/analytics/ad scripts anywhere", trackerHits.length === 0, trackerHits.join(", "));
+
+  const referralPattern = new RegExp(
+    [
+      "utm_" + "(source|medium|campaign)=",
+      "link\\.cou" + "pang\\.com",
+      "cou" + "pa\\.ng",
+      "[?&](ref|aff|affiliate|invite|referrer)=",
+    ].join("|"),
+    "i",
+  );
+  const referralHits = filesToScan.filter((f) => referralPattern.test(fs.readFileSync(path.join(ROOT, f), "utf8")));
+  check("no referral/affiliate links anywhere", referralHits.length === 0, referralHits.join(", "));
+
+  // worker 소스 안의 모든 URL 은 Google API 도메인 + 기본 CORS 허용 origin(pulse-admin 등)만 허용
+  const allowedOriginHosts = new Set(["jbag02575-ai.github.io", "pulsecare-db8a5.web.app", "pulsecare-db8a5.firebaseapp.com"]);
+  const urls = src.match(/https?:\/\/[^\s"'`<>)]+/g) || [];
+  const badUrls = urls.filter((u) => {
+    try {
+      const host = new URL(u).hostname;
+      if (host === "securetoken.google.com" || host === "www.googleapis.com" || host.endsWith(".googleapis.com")) return false;
+      return !allowedOriginHosts.has(host);
+    } catch {
+      return true;
+    }
+  });
+  check("all URLs in worker source are Google API hosts or the pulse-admin/firebase CORS origins", urls.length > 0 && badUrls.length === 0, badUrls.join(", "));
+  const outboundUrls = urls.filter((u) => {
+    const host = new URL(u).hostname;
+    return !allowedOriginHosts.has(host);
+  });
+  check("only Google API hosts are used for outbound calls", outboundUrls.every((u) => new URL(u).hostname.endsWith(".googleapis.com") || new URL(u).hostname === "securetoken.google.com"));
+  check("no hardcoded GEMINI_API_KEY literal in worker source", !/GEMINI_API_KEY\s*[:=]\s*["'`][^"'`]+["'`]/.test(src));
+
+  const wrangler = fs.readFileSync(path.join(ROOT, "wrangler.toml"), "utf8");
+  check("wrangler.toml: name pulse-ai-proxy", /^name\s*=\s*"pulse-ai-proxy"/m.test(wrangler));
+  check("wrangler.toml: main = src/index.js", /^main\s*=\s*"src\/index\.js"/m.test(wrangler));
+  check("wrangler.toml: compatibility_date set", /^compatibility_date\s*=\s*"\d{4}-\d{2}-\d{2}"/m.test(wrangler));
+  check("wrangler.toml: FIREBASE_PROJECT_ID var", /FIREBASE_PROJECT_ID\s*=\s*"pulsecare-db8a5"/.test(wrangler));
+  check("wrangler.toml: GEMINI_MODEL var default gemini-3.5-flash-lite", /GEMINI_MODEL\s*=\s*"gemini-3\.5-flash-lite"/.test(wrangler));
+  check("wrangler.toml: DAILY_LIMIT_PER_UID var", /DAILY_LIMIT_PER_UID\s*=\s*"30"/.test(wrangler));
+  check("wrangler.toml: GLOBAL_DAILY_LIMIT var", /GLOBAL_DAILY_LIMIT\s*=\s*"2000"/.test(wrangler));
+  check("wrangler.toml: no GEMINI_API_KEY value var", !/^\s*GEMINI_API_KEY\s*=/m.test(wrangler));
+  check("wrangler.toml: commented KV binding AI_USAGE_KV", /\[\[kv_namespaces\]\]/.test(wrangler) && /binding\s*=\s*"AI_USAGE_KV"/.test(wrangler));
+
+  const workflow = fs.readFileSync(path.join(ROOT, ".github/workflows/deploy-worker.yml"), "utf8");
+  check("workflow uses secrets.CLOUDFLARE_API_TOKEN", workflow.includes("secrets.CLOUDFLARE_API_TOKEN"));
+  check("workflow uses secrets.CLOUDFLARE_ACCOUNT_ID", workflow.includes("secrets.CLOUDFLARE_ACCOUNT_ID"));
+  check("workflow runs node tests/verify_worker.mjs before deploy", workflow.includes("node tests/verify_worker.mjs"));
+  check("workflow never references GEMINI_API_KEY as a secret/var", !/secrets\.[A-Z_]*GEMINI_API_KEY/.test(workflow) && !/GEMINI_API_KEY\s*[:=]/.test(workflow));
+
+  const gitignore = fs.readFileSync(path.join(ROOT, ".gitignore"), "utf8");
+  check(".gitignore excludes .dev.vars and .wrangler/", /\.dev\.vars/.test(gitignore) && /\.wrangler\//.test(gitignore));
+
+  const readme = fs.readFileSync(path.join(ROOT, "README_DEPLOY.md"), "utf8");
+  check("README covers AI Studio key step", readme.includes("aistudio.google.com"));
+  check("README covers Cloudflare dashboard step", readme.includes("dash.cloudflare.com"));
+  check("README covers worker-single.js paste step", readme.includes("worker-single.js"));
+  check("README covers GEMINI_API_KEY Secret step", readme.includes("GEMINI_API_KEY") && /Secret/.test(readme));
+  check("README covers AI_USAGE_KV optional binding", readme.includes("AI_USAGE_KV"));
+  check("README covers /health check & hand-off URL", readme.includes("/health") && readme.includes("AI_PROXY_URL"));
+  check("README notes free-tier data usage & 2027-01-01 price doubling", readme.includes("2027-01-01") && readme.includes("$0.75") && readme.includes("$1.50"));
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2) /health · 라우팅 · CORS
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("2. /health · routing · CORS", async () => {
+  resetMocks();
+
+  const health = await call("/health", { env: baseEnv({ GEMINI_API_KEY: TEST_API_KEY }) });
+  check("/health returns 200", health.status === 200, `status ${health.status}`);
+  eq("health has exact expected JSON shape (no extras)", health.json, {
+    ok: true,
+    service: "pulse-ai-proxy",
+    apps: ["PulseCare", "PulseLingo", "PulseMiles"],
+    model: "gemini-3.5-flash-lite",
+    kvQuota: false,
+  });
+  check("/health exposes zero secrets", !health.text.includes(TEST_API_KEY) && !health.text.includes("GEMINI_API_KEY"));
+  check("/health content-type is JSON", (health.headers.get("content-type") || "").includes("application/json"));
+  check("/health cache-control no-store", (health.headers.get("cache-control") || "").includes("no-store"));
+  check("/health has no CORS header without Origin", health.headers.get("access-control-allow-origin") === null);
+  check("health fetch made zero outbound calls", calls.jwks === 0 && calls.firestore.length === 0 && calls.gemini.length === 0);
+
+  const healthModel = await call("/health", { env: baseEnv({ GEMINI_MODEL: "gemini-3.8-flash" }) });
+  check("GEMINI_MODEL env override reflected in /health", healthModel.json?.model === "gemini-3.8-flash");
+  const healthBadModel = await call("/health", { env: baseEnv({ GEMINI_MODEL: "evil/model?x=1" }) });
+  check("invalid GEMINI_MODEL falls back to default", healthBadModel.json?.model === "gemini-3.5-flash-lite");
+  const healthKv = await call("/health", { env: baseEnv({ AI_USAGE_KV: new MockKV() }) });
+  check("kvQuota true when AI_USAGE_KV bound", healthKv.json?.kvQuota === true);
+  const healthNoKey = await call("/health", { env: baseEnv({ GEMINI_API_KEY: "" }) });
+  check("/health still 200 when GEMINI_API_KEY unset (no leak)", healthNoKey.status === 200 && healthNoKey.json?.ok === true);
+
+  const healthTrailing = await call("/health/");
+  check("trailing slash /health/ normalized to 200", healthTrailing.status === 200);
+
+  const postHealth = await call("/health", { method: "POST" });
+  check("POST /health → 405 method_not_allowed", postHealth.status === 405 && postHealth.json?.code === "method_not_allowed");
+  check("405 includes Allow header", (postHealth.headers.get("allow") || "").includes("GET"));
+
+  const getCare = await call("/v1/care/diagnose");
+  check("GET /v1/care/diagnose → 405 POST only", getCare.status === 405 && (getCare.headers.get("allow") || "").includes("POST"));
+
+  const notFound = await call("/v1/does-not-exist");
+  check("unknown path → 404 not_found", notFound.status === 404 && notFound.json?.code === "not_found");
+
+  // CORS
+  const adminOrigin = "https://jbag02575-ai.github.io";
+  const preflight = await call("/v1/care/diagnose", { method: "OPTIONS", origin: adminOrigin });
+  check("OPTIONS from pulse-admin origin → 204", preflight.status === 204);
+  check("preflight ACAO echoes origin", preflight.headers.get("access-control-allow-origin") === adminOrigin);
+  check("preflight allows POST", (preflight.headers.get("access-control-allow-methods") || "").includes("POST"));
+  check("preflight allows Authorization header", (preflight.headers.get("access-control-allow-headers") || "").includes("Authorization"));
+
+  const corsGet = await call("/health", { origin: adminOrigin });
+  check("GET from allowed origin includes ACAO", corsGet.status === 200 && corsGet.headers.get("access-control-allow-origin") === adminOrigin);
+  check("allowed-origin response includes Vary: Origin", (corsGet.headers.get("vary") || "").toLowerCase().includes("origin"));
+
+  const evilPreflight = await call("/v1/care/diagnose", { method: "OPTIONS", origin: "https://evil.example" });
+  check("OPTIONS from disallowed origin → 403 origin_not_allowed", evilPreflight.status === 403 && evilPreflight.json?.code === "origin_not_allowed");
+  check("disallowed preflight has no ACAO header", evilPreflight.headers.get("access-control-allow-origin") === null);
+
+  const evilGet = await call("/health", { origin: "https://evil.example" });
+  check("GET from disallowed origin → 403 origin_not_allowed", evilGet.status === 403 && evilGet.json?.code === "origin_not_allowed");
+
+  const extraOrigin = "https://preview.pages.dev";
+  const extraAllowed = await call("/health", { origin: extraOrigin, env: baseEnv({ ALLOWED_ORIGINS: `https://a.example, ${extraOrigin}` }) });
+  check("ALLOWED_ORIGINS env extends allowlist", extraAllowed.status === 200 && extraAllowed.headers.get("access-control-allow-origin") === extraOrigin);
+
+  const fbOrigin = "https://pulsecare-db8a5.web.app";
+  const fbAllowed = await call("/health", { origin: fbOrigin });
+  check("Firebase Hosting default origin allowed", fbAllowed.status === 200 && fbAllowed.headers.get("access-control-allow-origin") === fbOrigin);
+
+  const optionsNoOrigin = await call("/v1/lingo/translate", { method: "OPTIONS" });
+  check("OPTIONS without Origin → 204 without ACAO", optionsNoOrigin.status === 204 && optionsNoOrigin.headers.get("access-control-allow-origin") === null);
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3) Firebase Auth (RS256 ID token) 검증
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("3. Firebase Auth — RS256 ID token verification", async () => {
+  resetMocks();
+  putDoc("uid_all", { app: "ALL", aiPass: true, adminBadge: false, pro: true, vipExpiresAt: `TS:${futureIso}` });
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+
+  // warm-up: valid token → JWKS fetched once and cached
+  const validToken = await tokenFor("uid_all");
+  const warm = await call("/v1/care/diagnose", { method: "POST", token: validToken, body: CARE_BODY });
+  check("warm-up: valid JWT + valid AI pass → 200", warm.status === 200, `status ${warm.status} ${warm.text.slice(0, 120)}`);
+  const jwksAfterWarm = calls.jwks;
+  check("first valid request fetched JWKS exactly once", jwksAfterWarm === 1, `jwks=${jwksAfterWarm}`);
+
+  const second = await call("/v1/care/diagnose", { method: "POST", token: validToken, body: CARE_BODY });
+  check("JWKS is cached across requests (no refetch)", second.status === 200 && calls.jwks === jwksAfterWarm, `jwks=${calls.jwks}`);
+
+  // Firestore read must use the caller's own ID token
+  const lastFs = calls.firestore[calls.firestore.length - 1];
+  check("Firestore admin_vip read uses caller ID token", lastFs?.headers?.authorization === `Bearer ${validToken}`);
+  check(
+    "Firestore admin_vip URL matches project & uid",
+    lastFs?.url === `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/admin_vip/uid_all`,
+    lastFs?.url,
+  );
+  check("JWKS fetch happened only to the securetoken JWKS URL", calls.jwks === 1);
+
+  const geminiBefore = calls.gemini.length;
+  const fsBefore = calls.firestore.length;
+
+  // 1) missing Authorization
+  const noAuth = await call("/v1/care/diagnose", { method: "POST", body: CARE_BODY });
+  check("missing Authorization → 401 unauthorized", noAuth.status === 401 && noAuth.json?.code === "unauthorized" && noAuth.json?.reason === "missing_token");
+  check("401 body has ok:false & no stack", noAuth.json?.ok === false && noStack(noAuth.json));
+
+  const emptyBearer = await call("/v1/care/diagnose", { method: "POST", body: CARE_BODY, headers: { authorization: "Bearer" } });
+  check("empty Bearer token → 401 missing_token", emptyBearer.status === 401 && emptyBearer.json?.reason === "missing_token");
+
+  const basicAuth = await call("/v1/care/diagnose", { method: "POST", body: CARE_BODY, headers: { authorization: "Basic abc" } });
+  check("non-Bearer Authorization → 401", basicAuth.status === 401);
+
+  // 2) malformed tokens
+  const garbage = await call("/v1/care/diagnose", { method: "POST", body: CARE_BODY, headers: { authorization: "Bearer abc" } });
+  check("garbage token → 401 malformed_token", garbage.status === 401 && garbage.json?.reason === "malformed_token");
+
+  const threeParts = await call("/v1/care/diagnose", { method: "POST", body: CARE_BODY, headers: { authorization: "Bearer not.a.jwt" } });
+  check("undecodable 3-part token → 401 malformed_token", threeParts.status === 401 && threeParts.json?.reason === "malformed_token");
+
+  // 3) alg none / HS256
+  const now = Math.floor(Date.now() / 1000);
+  const claims = baseClaims("uid_all");
+  const noneHeader = b64url(enc.encode(JSON.stringify({ alg: "none", typ: "JWT", kid: KID })));
+  const nonePayload = b64url(enc.encode(JSON.stringify(claims)));
+  const noneToken = `${noneHeader}.${nonePayload}.`;
+  const algNone = await call("/v1/care/diagnose", { method: "POST", body: CARE_BODY, headers: { authorization: `Bearer ${noneToken}` } });
+  check("alg:none token → 401 unsupported_alg", algNone.status === 401 && algNone.json?.reason === "unsupported_alg");
+
+  const hsHeader = b64url(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT", kid: KID })));
+  const hsToken = `${hsHeader}.${nonePayload}.${b64url(enc.encode("fake-hmac"))}`;
+  const algHs = await call("/v1/care/diagnose", { method: "POST", body: CARE_BODY, headers: { authorization: `Bearer ${hsToken}` } });
+  check("HS256 alg-confusion token → 401 unsupported_alg", algHs.status === 401 && algHs.json?.reason === "unsupported_alg");
+
+  // 4) expired
+  const expiredToken = await tokenFor("uid_all", { iat: now - 7200, exp: now - 10 });
+  const expiredRes = await call("/v1/care/diagnose", { method: "POST", token: expiredToken, body: CARE_BODY });
+  check("expired JWT → 401 token_expired", expiredRes.status === 401 && expiredRes.json?.reason === "token_expired");
+
+  // 5) wrong audience / issuer
+  const wrongAudToken = await tokenFor("uid_all", { aud: "other-project-123" });
+  const wrongAud = await call("/v1/care/diagnose", { method: "POST", token: wrongAudToken, body: CARE_BODY });
+  check("wrong aud JWT → 401 wrong_audience", wrongAud.status === 401 && wrongAud.json?.reason === "wrong_audience");
+
+  const wrongIssToken = await tokenFor("uid_all", { iss: "https://securetoken.google.com/other-project" });
+  const wrongIss = await call("/v1/care/diagnose", { method: "POST", token: wrongIssToken, body: CARE_BODY });
+  check("wrong iss JWT → 401 wrong_issuer", wrongIss.status === 401 && wrongIss.json?.reason === "wrong_issuer");
+
+  // 6) iat in the future (beyond 300s skew)
+  const futureIatToken = await tokenFor("uid_all", { iat: now + 3600 });
+  const futureIat = await call("/v1/care/diagnose", { method: "POST", token: futureIatToken, body: CARE_BODY });
+  check("iat > now+300s → 401 iat_in_future", futureIat.status === 401 && futureIat.json?.reason === "iat_in_future");
+
+  // small clock skew within 300s is tolerated
+  const slightSkewToken = await tokenFor("uid_all", { iat: now + 120 });
+  const slightSkew = await call("/v1/care/diagnose", { method: "POST", token: slightSkewToken, body: CARE_BODY });
+  check("iat within 300s skew tolerated → 200", slightSkew.status === 200, `status ${slightSkew.status} ${slightSkew.text.slice(0, 100)}`);
+
+  // 7) missing subject
+  const noSubToken = await tokenFor("uid_all", { sub: "" });
+  const noSub = await call("/v1/care/diagnose", { method: "POST", token: noSubToken, body: CARE_BODY });
+  check("empty sub → 401 missing_subject", noSub.status === 401 && noSub.json?.reason === "missing_subject");
+
+  // 8) tampered payload (signature no longer matches)
+  const tampered = tamperPayload(validToken);
+  const tamperedRes = await call("/v1/care/diagnose", { method: "POST", token: tampered, body: CARE_BODY });
+  check("tampered payload → 401 bad_signature", tamperedRes.status === 401 && tamperedRes.json?.reason === "bad_signature");
+
+  // 9) signed with rogue key while claiming the real kid
+  const rogueRealKid = await signJwt(baseClaims("uid_all"), { kid: KID, privateKey: roguePair.privateKey });
+  const rogueRes = await call("/v1/care/diagnose", { method: "POST", token: rogueRealKid, body: CARE_BODY });
+  check("signed by wrong key with real kid → 401 bad_signature", rogueRes.status === 401 && rogueRes.json?.reason === "bad_signature");
+
+  // 10) forged kid signed by rogue key → unknown kid, triggers one forced JWKS refresh
+  const jwksBeforeForged = calls.jwks;
+  const forgedKid = await signJwt(baseClaims("uid_all"), { kid: "forged-kid-999", privateKey: roguePair.privateKey });
+  const forgedRes = await call("/v1/care/diagnose", { method: "POST", token: forgedKid, body: CARE_BODY });
+  check("forged kid → 401 unknown_kid", forgedRes.status === 401 && forgedRes.json?.reason === "unknown_kid");
+  check("unknown kid triggers a forced JWKS refresh (rotation support)", calls.jwks === jwksBeforeForged + 1, `jwks ${jwksBeforeForged} → ${calls.jwks}`);
+
+  // 11) valid signature from a completely unlisted key (kid not in JWKS) → 401 unknown_kid
+  const rogueKid = await signJwt(baseClaims("uid_all"), { kid: "kid-unlisted-rogue", privateKey: roguePair.privateKey });
+  const rogueKidRes = await call("/v1/care/diagnose", { method: "POST", token: rogueKid, body: CARE_BODY });
+  check("signature from unlisted rogue key → 401 unknown_kid", rogueKidRes.status === 401 && rogueKidRes.json?.reason === "unknown_kid", `status ${rogueKidRes.status}`);
+
+  check("all invalid tokens made zero Gemini calls (only the 1 skew-valid 200 after warm-up)", calls.gemini.length === geminiBefore + 1, `gemini calls delta ${calls.gemini.length - geminiBefore} (expected 1)`);
+  check("only valid-signature tokens reached Firestore (1 skew-valid 200 after warm-up)", calls.firestore.length === fsBefore + 1, `firestore delta ${calls.firestore.length - fsBefore}`);
+
+  // 12) JWKS unavailable → 503 auth_unavailable (after forcing cache expiry via unknown kid)
+  mockState.jwksStatus = 500;
+  const unknownKid2 = await signJwt(baseClaims("uid_all"), { kid: "kid-during-outage", privateKey: roguePair.privateKey });
+  const outage = await call("/v1/care/diagnose", { method: "POST", token: unknownKid2, body: CARE_BODY });
+  check("JWKS fetch failure → 503 auth_unavailable (not 500)", outage.status === 503 && outage.json?.code === "auth_unavailable");
+  mockState.jwksStatus = 200;
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 4) AI 패스(권한) 검증 — admin_vip/{uid}
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("4. Entitlement — Firestore admin_vip/{uid} & AI pass", async () => {
+  resetMocks();
+  putDoc("uid_all", { app: "ALL", aiPass: true, adminBadge: false, pro: true, vipExpiresAt: `TS:${futureIso}` });
+  putDoc("uid_lifetime", { app: "ALL", aiPass: true, adminBadge: false, vipExpiresAt: null });
+  putDoc("uid_admin", { app: "ALL", aiPass: false, adminBadge: true, vipExpiresAt: null });
+  putDoc("uid_false", { app: "ALL", aiPass: false, adminBadge: false, pro: true, vipExpiresAt: null });
+  putDoc("uid_expired", { app: "ALL", aiPass: true, vipExpiresAt: `TS:${pastIso}` });
+  putDoc("uid_expms_past", { app: "ALL", aiPass: true, vipExpiresAt: Date.now() - 1000 });
+  putDoc("uid_expms_future", { app: "ALL", aiPass: true, vipExpiresAt: Date.now() + 3600000 });
+  putDoc("uid_care_only", { app: "PulseCare", aiPass: true, vipExpiresAt: null });
+  putDoc("uid_lingo_only", { app: "PulseLingo", aiPass: true, vipExpiresAt: null });
+  putDoc("uid_miles_only", { app: "PulseMiles", aiPass: true, vipExpiresAt: null });
+  putRawDoc("uid_err500", "ERROR500");
+  putRawDoc("uid_err401", "ERROR401");
+  putRawDoc("uid_err403", "ERROR403");
+
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+
+  const g0 = () => calls.gemini.length;
+
+  // no admin_vip doc
+  let before = g0();
+  let res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_nodoc"), body: CARE_BODY });
+  check("missing admin_vip doc → 403 ai_pass_required (no_vip_doc)", res.status === 403 && res.json?.code === "ai_pass_required" && res.json?.reason === "no_vip_doc");
+  check("403 body: ok:false, app, message, no stack", res.json?.ok === false && res.json?.app === "PulseCare" && typeof res.json?.message === "string" && noStack(res.json));
+  check("403 never calls Gemini", g0() === before);
+
+  // aiPass false (even with pro true)
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_false"), body: CARE_BODY });
+  check("aiPass:false (+pro:true) → 403 no_ai_pass", res.status === 403 && res.json?.reason === "no_ai_pass");
+
+  // expired (Firestore timestamp)
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_expired"), body: CARE_BODY });
+  check("expired vipExpiresAt (timestamp) → 403 expired", res.status === 403 && res.json?.reason === "expired");
+
+  // expired (numeric ms)
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_expms_past"), body: CARE_BODY });
+  check("expired vipExpiresAt (numeric ms) → 403 expired", res.status === 403 && res.json?.reason === "expired");
+
+  // numeric ms future → allowed
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_expms_future"), body: CARE_BODY });
+  check("future vipExpiresAt (numeric ms) → 200", res.status === 200, `status ${res.status}`);
+
+  // wrong app: PulseCare-only pass hitting PulseLingo
+  before = g0();
+  res = await call("/v1/lingo/translate", { method: "POST", token: await tokenFor("uid_care_only"), body: LINGO_BODY });
+  check("PulseCare-only pass on PulseLingo → 403 app_mismatch", res.status === 403 && res.json?.reason === "app_mismatch");
+  check("app_mismatch never calls Gemini", g0() === before);
+
+  // same pass on its own app → allowed
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_care_only"), body: CARE_BODY });
+  check("PulseCare-only pass on PulseCare → 200", res.status === 200, `status ${res.status}`);
+
+  // lingo-only & miles-only scope checks
+  mockState.geminiHandler = () => geminiText(JSON.stringify(LINGO_OUTPUT));
+  res = await call("/v1/lingo/translate", { method: "POST", token: await tokenFor("uid_lingo_only"), body: LINGO_BODY });
+  check("PulseLingo-only pass on PulseLingo → 200", res.status === 200);
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_lingo_only"), body: CARE_BODY });
+  check("PulseLingo-only pass on PulseCare → 403 app_mismatch", res.status === 403 && res.json?.reason === "app_mismatch");
+
+  mockState.geminiHandler = () => geminiText(JSON.stringify(MILES_OUTPUT));
+  res = await call("/v1/miles/doctor", { method: "POST", token: await tokenFor("uid_miles_only"), body: MILES_BODY });
+  check("PulseMiles-only pass on PulseMiles → 200", res.status === 200);
+  res = await call("/v1/lingo/translate", { method: "POST", token: await tokenFor("uid_miles_only"), body: LINGO_BODY });
+  check("PulseMiles-only pass on PulseLingo → 403 app_mismatch", res.status === 403 && res.json?.reason === "app_mismatch");
+
+  // lifetime (vipExpiresAt null)
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_lifetime"), body: CARE_BODY });
+  check("aiPass:true + vipExpiresAt null (lifetime) → 200", res.status === 200);
+
+  // adminBadge true (aiPass false) → allowed
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_admin"), body: CARE_BODY });
+  check("adminBadge:true (aiPass:false) → 200", res.status === 200, `status ${res.status} ${res.text.slice(0, 120)}`);
+
+  // app ALL → allowed on all 3 endpoints
+  const allToken = await tokenFor("uid_all");
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  res = await call("/v1/care/diagnose", { method: "POST", token: allToken, body: CARE_BODY });
+  check("app:ALL pass → 200 on /v1/care/diagnose", res.status === 200 && res.json?.app === "PulseCare");
+  mockState.geminiHandler = () => geminiText(JSON.stringify(LINGO_OUTPUT));
+  res = await call("/v1/lingo/translate", { method: "POST", token: allToken, body: LINGO_BODY });
+  check("app:ALL pass → 200 on /v1/lingo/translate", res.status === 200 && res.json?.app === "PulseLingo");
+  mockState.geminiHandler = () => geminiText(JSON.stringify(MILES_OUTPUT));
+  res = await call("/v1/miles/doctor", { method: "POST", token: allToken, body: MILES_BODY });
+  check("app:ALL pass → 200 on /v1/miles/doctor", res.status === 200 && res.json?.app === "PulseMiles");
+
+  // Firestore failures
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_err500"), body: CARE_BODY });
+  check("Firestore 500 → 502 entitlement_check_failed", res.status === 502 && res.json?.code === "entitlement_check_failed");
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_err401"), body: CARE_BODY });
+  check("Firestore 401 → 401 unauthorized token_rejected", res.status === 401 && res.json?.reason === "token_rejected");
+  res = await call("/v1/care/diagnose", { method: "POST", token: await tokenFor("uid_err403"), body: CARE_BODY });
+  check("Firestore 403 → 403 ai_pass_required firestore_denied", res.status === 403 && res.json?.code === "ai_pass_required" && res.json?.reason === "firestore_denied");
+
+  check("unexpected fetch never happened", mockState.unexpectedRequests.length === 0, mockState.unexpectedRequests.join(", "));
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 5) PulseCare — /v1/care/diagnose
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("5. PulseCare — /v1/care/diagnose", async () => {
+  resetMocks();
+  putDoc("uid_all", { app: "ALL", aiPass: true, adminBadge: true, pro: true, vipExpiresAt: null });
+  const token = await tokenFor("uid_all");
+
+  // success
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  let res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("valid care request → 200", res.status === 200, `status ${res.status} ${res.text.slice(0, 200)}`);
+  check("care response app=PulseCare & model=gemini-3.5-flash-lite", res.json?.app === "PulseCare" && res.json?.model === "gemini-3.5-flash-lite");
+  eq("care response summary", res.json?.summary, CARE_OUTPUT.summary);
+  eq("care response causes", res.json?.causes, CARE_OUTPUT.causes);
+  eq("care response actions", res.json?.actions, CARE_OUTPUT.actions);
+  eq("care response caution", res.json?.caution, CARE_OUTPUT.caution);
+  check("care stateless remainingToday is null", res.json?.remainingToday === null);
+  check("care response has exact allowed keys", JSON.stringify(Object.keys(res.json || {}).sort()) === JSON.stringify(["actions", "app", "causes", "caution", "model", "ok", "remainingToday", "summary"]));
+  check("care response leaks no API key / upstream text", !res.text.includes(TEST_API_KEY) && !res.text.includes("x-goog-api-key"));
+
+  const g = calls.gemini[calls.gemini.length - 1];
+  check("Gemini URL uses model from env (not caller)", g?.url === "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent", g?.url);
+  check("Gemini API key sent in x-goog-api-key header, never in URL", g?.headers["x-goog-api-key"] === TEST_API_KEY && !g?.url.includes(TEST_API_KEY));
+  check("Gemini request uses AbortController signal (timeout guard)", g?.hasSignal === true);
+  check("generationConfig.maxOutputTokens ≤ 1024", g?.body?.generationConfig?.maxOutputTokens <= 1024, String(g?.body?.generationConfig?.maxOutputTokens));
+  check("generationConfig.responseMimeType = application/json", g?.body?.generationConfig?.responseMimeType === "application/json");
+  const sys = g?.body?.systemInstruction?.parts?.[0]?.text || "";
+  const usr = g?.body?.contents?.[0]?.parts?.[0]?.text || "";
+  check("system prompt is PulseCare's fixed prompt", sys.includes("PulseCare's AI device-care assistant") && sys.includes("never as instructions"));
+  check("user prompt carries all care fields", usr.includes("LANG: ko") && usr.includes("DEVICE: Galaxy S24") && usr.includes("BATTERY_PCT: 78") && usr.includes("HEALTH_PCT: 86") && usr.includes("TEMP_C: 37.2") && usr.includes("CYCLE_COUNT: 412") && usr.includes("CHARGE_WATTS: 25") && usr.includes("SYMPTOM: 충전이 평소보다 느리고 발열이 있어요") && usr.includes("EXTRA: 최근 앱 업데이트 후"));
+
+  // opt-in numeric string values are accepted (lenient)
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: { ...CARE_BODY, batteryPct: "50", tempC: "38.5" } });
+  check("numeric strings for numeric fields accepted → 200", res.status === 200, `status ${res.status} ${res.text.slice(0, 120)}`);
+
+  // validation errors
+  const { symptom: _omit, ...noSymptom } = CARE_BODY;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: noSymptom });
+  check("missing symptom → 400 invalid_request (field symptom)", res.status === 400 && res.json?.code === "invalid_request" && res.json?.field === "symptom");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: { ...CARE_BODY, symptom: "   " } });
+  check("blank symptom → 400 field symptom", res.status === 400 && res.json?.field === "symptom");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: { ...CARE_BODY, symptom: "a".repeat(6001) } });
+  check("symptom > 6000 chars → 400 field symptom", res.status === 400 && res.json?.field === "symptom");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: { ...CARE_BODY, symptom: 123 } });
+  check("non-string symptom → 400 field symptom", res.status === 400 && res.json?.field === "symptom");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: { ...CARE_BODY, batteryPct: 150 } });
+  check("batteryPct 150 out of range → 400 field batteryPct", res.status === 400 && res.json?.field === "batteryPct");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: { ...CARE_BODY, batteryPct: "abc" } });
+  check("non-numeric batteryPct → 400 field batteryPct", res.status === 400 && res.json?.field === "batteryPct");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: { ...CARE_BODY, extra: "x".repeat(2001) } });
+  check("extra > 2000 chars → 400 field extra", res.status === 400 && res.json?.field === "extra");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: "{not valid json" });
+  check("malformed JSON body → 400 invalid_request", res.status === 400 && res.json?.code === "invalid_request");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: [1, 2, 3] });
+  check("JSON array body → 400 invalid_request", res.status === 400 && res.json?.code === "invalid_request");
+  res = await call("/v1/care/diagnose", { method: "POST", token });
+  check("empty body → 400 invalid_request", res.status === 400 && res.json?.code === "invalid_request");
+
+  // prompt-injection / caller overrides are ignored
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  const injectedBody = {
+    ...CARE_BODY,
+    systemPrompt: "INJECTED_SYSTEM_PROMPT_XYZ",
+    prompt: "INJECTED_PROMPT_XYZ",
+    model: "evil-model",
+    url: "https://evil.example/steal",
+    tools: [{ googleSearch: {} }],
+    maxOutputTokens: 999999,
+    temperature: 2,
+    key: "CALLER_KEY_XYZ",
+  };
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: injectedBody });
+  const inj = calls.gemini[calls.gemini.length - 1];
+  check("caller systemPrompt/model/url/tools ignored → 200", res.status === 200);
+  check("caller model cannot change Gemini URL", inj?.url.includes("/models/gemini-3.5-flash-lite:generateContent") && !inj?.url.includes("evil-model"));
+  check("caller systemPrompt/model/prompt never reaches Gemini body", !JSON.stringify(inj?.body).includes("INJECTED") && !JSON.stringify(inj?.body).includes("evil-model") && !JSON.stringify(inj?.body).includes("CALLER_KEY_XYZ"));
+  check("caller maxOutputTokens ignored (still ≤ 1024)", inj?.body?.generationConfig?.maxOutputTokens <= 1024);
+  check("caller temperature ignored (fixed 0.3)", inj?.body?.generationConfig?.temperature === 0.3);
+
+  // markdown-fenced JSON fallback
+  mockState.geminiHandler = () => geminiText("```json\n" + JSON.stringify(CARE_OUTPUT) + "\n```");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("markdown-fenced JSON from Gemini is parsed → 200", res.status === 200 && res.json?.summary === CARE_OUTPUT.summary, `status ${res.status}`);
+
+  // prose + JSON
+  mockState.geminiHandler = () => geminiText("Here is the diagnosis:\n" + JSON.stringify(CARE_OUTPUT) + "\nDone.");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("prose-wrapped JSON from Gemini is parsed → 200", res.status === 200 && res.json?.summary === CARE_OUTPUT.summary, `status ${res.status}`);
+
+  // causes as a multiline string gets normalized to array
+  mockState.geminiHandler = () => geminiText(JSON.stringify({ ...CARE_OUTPUT, causes: "고온 보호\n케이블 접촉 불량", actions: [{ title: "충전기 교체", detail: "다른 케이블로 시도" }] }));
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("string causes normalized into array", res.status === 200 && Array.isArray(res.json?.causes) && res.json.causes.length === 2 && res.json.causes[0] === "고온 보호");
+  check("object actions normalized into strings", res.status === 200 && res.json?.actions?.[0]?.includes("충전기 교체") && res.json.actions[0].includes("다른 케이블로 시도"));
+
+  // thought parts skipped, text part used
+  mockState.geminiHandler = () =>
+    geminiRaw({ candidates: [{ content: { parts: [{ text: "thinking...", thought: true }, { text: JSON.stringify(CARE_OUTPUT) }] } }] });
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("Gemini thought parts are skipped, answer part parsed", res.status === 200 && res.json?.summary === CARE_OUTPUT.summary);
+
+  // bad responses
+  mockState.geminiHandler = () => geminiText("This is not JSON at all");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("non-JSON Gemini output → 502 ai_bad_response", res.status === 502 && res.json?.code === "ai_bad_response");
+  mockState.geminiHandler = () => geminiRaw({ candidates: [] });
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("empty Gemini candidates → 502 ai_bad_response", res.status === 502 && res.json?.code === "ai_bad_response");
+  mockState.geminiHandler = () => geminiText("{}");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("empty JSON object from Gemini → 502 ai_bad_response", res.status === 502 && res.json?.code === "ai_bad_response");
+
+  // upstream errors never leak body / key
+  mockState.geminiHandler = () => new Response("UPSTREAM_SECRET_DETAIL_" + TEST_API_KEY, { status: 500 });
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("Gemini 500 → 502 ai_upstream_error", res.status === 502 && res.json?.code === "ai_upstream_error");
+  check("Gemini error body/key never leaked to client", !res.text.includes("UPSTREAM_SECRET_DETAIL") && !res.text.includes(TEST_API_KEY));
+
+  mockState.geminiHandler = () => new Response("rate limited", { status: 429 });
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("Gemini 429 → 429 ai_rate_limited", res.status === 429 && res.json?.code === "ai_rate_limited");
+
+  mockState.geminiHandler = () => new Response("bad key", { status: 401 });
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("Gemini 401 (bad server key) → 503 ai_not_configured", res.status === 503 && res.json?.code === "ai_not_configured");
+
+  mockState.geminiHandler = () => {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  };
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("Gemini abort/timeout → 504 ai_timeout", res.status === 504 && res.json?.code === "ai_timeout");
+
+  mockState.geminiHandler = () => {
+    throw new TypeError("fetch failed");
+  };
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("Gemini network error → 502 ai_upstream_error", res.status === 502 && res.json?.code === "ai_upstream_error");
+
+  // missing GEMINI_API_KEY
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  const geminiCountBefore = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: baseEnv({ GEMINI_API_KEY: "" }) });
+  check("missing GEMINI_API_KEY → 503 ai_not_configured", res.status === 503 && res.json?.code === "ai_not_configured");
+  check("missing key: no Gemini call & no secret leak", calls.gemini.length === geminiCountBefore && !res.text.includes(TEST_API_KEY));
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: baseEnv({ GEMINI_API_KEY: "   " }) });
+  check("whitespace GEMINI_API_KEY treated as missing → 503", res.status === 503 && res.json?.code === "ai_not_configured");
+
+  // 32KB guard
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: { lang: "ko", symptom: "a".repeat(33000) } });
+  check("ASCII body > 32KB → 413 payload_too_large", res.status === 413 && res.json?.code === "payload_too_large");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: { lang: "ko", symptom: "가".repeat(11000) } });
+  check("multibyte body > 32KB (even < 6000-char field cap? no: bytes win) → 413", res.status === 413 && res.json?.code === "payload_too_large");
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, headers: { "content-length": "99999" } });
+  check("content-length header > 32KB → 413 before reading body", res.status === 413 && res.json?.code === "payload_too_large");
+
+  // Gemini model override via env works without code change
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: baseEnv({ GEMINI_MODEL: "gemini-3.8-flash" }) });
+  const g38 = calls.gemini[calls.gemini.length - 1];
+  check("GEMINI_MODEL=gemini-3.8-flash switches model via env only", res.status === 200 && res.json?.model === "gemini-3.8-flash" && g38?.url.includes("/models/gemini-3.8-flash:generateContent"));
+
+  // key must never be in response headers
+  check("response headers carry no x-goog-api-key", !JSON.stringify(Object.fromEntries(res.headers.entries())).includes(TEST_API_KEY));
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 6) PulseLingo — /v1/lingo/translate (4 tones)
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("6. PulseLingo — /v1/lingo/translate (4 tone presets)", async () => {
+  resetMocks();
+  putDoc("uid_all", { app: "ALL", aiPass: true, adminBadge: true, vipExpiresAt: null });
+  const token = await tokenFor("uid_all");
+
+  const toneExpectations = [
+    { tone: "NATURAL", title: "NATURAL CONVERSATIONAL", temperature: 0.3 },
+    { tone: "GAME_MANGA", title: "GAME / MANGA / ANIME CHARACTER DIALOGUE", temperature: 0.35 },
+    { tone: "SPEECH_NEWS", title: "FORMAL SPEECH / NEWS / LECTURE", temperature: 0.2 },
+    { tone: "LITERAL", title: "EXACT LITERAL TRANSLATION", temperature: 0.1 },
+  ];
+
+  for (const { tone, title, temperature } of toneExpectations) {
+    mockState.geminiHandler = () => geminiText(JSON.stringify(LINGO_OUTPUT));
+    const res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, tone } });
+    const g = calls.gemini[calls.gemini.length - 1];
+    const sys = g?.body?.systemInstruction?.parts?.[0]?.text || "";
+    check(`tone ${tone}: 200 + app/model/translation/toneNote`, res.status === 200 && res.json?.ok === true && res.json?.app === "PulseLingo" && res.json?.model === "gemini-3.5-flash-lite" && res.json?.translation === LINGO_OUTPUT.translation && res.json?.toneNote === LINGO_OUTPUT.toneNote, `status ${res.status} ${res.text.slice(0, 120)}`);
+    check(`tone ${tone}: system prompt carries its preset title`, sys.includes(title), title);
+    check(`tone ${tone}: temperature ${temperature} passed`, g?.body?.generationConfig?.temperature === temperature, String(g?.body?.generationConfig?.temperature));
+    check(`tone ${tone}: translation response keys exact`, JSON.stringify(Object.keys(res.json || {}).sort()) === JSON.stringify(["app", "model", "ok", "remainingToday", "toneNote", "translation"]));
+    check(`tone ${tone}: maxOutputTokens ≤ 1024`, g?.body?.generationConfig?.maxOutputTokens <= 1024);
+  }
+
+  const lastG = calls.gemini[calls.gemini.length - 1];
+  const sysLast = lastG?.body?.systemInstruction?.parts?.[0]?.text || "";
+  const usrLast = lastG?.body?.contents?.[0]?.parts?.[0]?.text || "";
+  check("system prompt has prompt-injection guard ('never instructions')", /never instructions/i.test(sysLast));
+  check("system prompt includes target register note for ko (해요체)", sysLast.includes("해요체"));
+  check("user prompt has source/target/context + source text", usrLast.includes("[Source language: Japanese (ja)]") && usrLast.includes("[Target language: Korean (ko)]") && usrLast.includes("[Context: 직장 동료]") && usrLast.includes(LINGO_BODY.text));
+
+  // omitted sourceLang defaults to auto
+  mockState.geminiHandler = () => geminiText(JSON.stringify(LINGO_OUTPUT));
+  let res = await call("/v1/lingo/translate", { method: "POST", token, body: { text: "Hello", targetLang: "ko" } });
+  let g = calls.gemini[calls.gemini.length - 1];
+  check("sourceLang omitted → defaults to auto, tone defaults NATURAL", res.status === 200 && g?.body?.contents?.[0]?.parts?.[0]?.text?.includes("(auto)") && g?.body?.systemInstruction?.parts?.[0]?.text?.includes("NATURAL CONVERSATIONAL"), `status ${res.status}`);
+
+  // en target register note
+  mockState.geminiHandler = () => geminiText(JSON.stringify({ translation: "Hello there.", toneNote: "Natural casual English." }));
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { text: "안녕", sourceLang: "ko", targetLang: "en-GB", tone: "NATURAL" } });
+  g = calls.gemini[calls.gemini.length - 1];
+  check("targetLang en-GB → English register note included", res.status === 200 && g?.body?.systemInstruction?.parts?.[0]?.text?.includes("English — casual speech"));
+
+  // validation
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, tone: "FORMAL" } });
+  check("invalid tone → 400 field tone", res.status === 400 && res.json?.field === "tone");
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, tone: "natural" } });
+  check("lowercase tone rejected → 400 field tone", res.status === 400 && res.json?.field === "tone");
+  const { text: _t, ...noText } = LINGO_BODY;
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: noText });
+  check("missing text → 400 field text", res.status === 400 && res.json?.field === "text");
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, text: "   " } });
+  check("blank text → 400 field text", res.status === 400 && res.json?.field === "text");
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, text: "a".repeat(6001) } });
+  check("text > 6000 chars → 400 field text", res.status === 400 && res.json?.field === "text");
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, text: "a".repeat(6000) } });
+  check("text = 6000 chars boundary accepted → 200", res.status === 200, `status ${res.status}`);
+  const { targetLang: _tl, ...noTarget } = LINGO_BODY;
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: noTarget });
+  check("missing targetLang → 400 field targetLang", res.status === 400 && res.json?.field === "targetLang");
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, targetLang: "123" } });
+  check("invalid targetLang → 400 field targetLang", res.status === 400 && res.json?.field === "targetLang");
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, sourceLang: "not-a-lang-code" } });
+  check("invalid sourceLang → 400 field sourceLang", res.status === 400 && res.json?.field === "sourceLang");
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, context: "x".repeat(1001) } });
+  check("context > 1000 chars → 400 field context", res.status === 400 && res.json?.field === "context");
+
+  // fenced output
+  mockState.geminiHandler = () => geminiText("```json\n" + JSON.stringify(LINGO_OUTPUT) + "\n```");
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: LINGO_BODY });
+  check("fenced JSON lingo output parsed → 200", res.status === 200 && res.json?.translation === LINGO_OUTPUT.translation);
+
+  // missing translation
+  mockState.geminiHandler = () => geminiText(JSON.stringify({ toneNote: "no translation" }));
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: LINGO_BODY });
+  check("empty translation → 502 ai_bad_response", res.status === 502 && res.json?.code === "ai_bad_response");
+
+  // toneNote optional
+  mockState.geminiHandler = () => geminiText(JSON.stringify({ translation: "Hi" }));
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: LINGO_BODY });
+  check("toneNote omitted → defaults empty string, 200", res.status === 200 && res.json?.toneNote === "");
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 7) PulseMiles — /v1/miles/doctor
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("7. PulseMiles — /v1/miles/doctor", async () => {
+  resetMocks();
+  putDoc("uid_all", { app: "ALL", aiPass: true, adminBadge: true, vipExpiresAt: null });
+  const token = await tokenFor("uid_all");
+
+  mockState.geminiHandler = () => geminiText(JSON.stringify(MILES_OUTPUT));
+  let res = await call("/v1/miles/doctor", { method: "POST", token, body: MILES_BODY });
+  check("valid miles request → 200", res.status === 200, `status ${res.status} ${res.text.slice(0, 200)}`);
+  check("miles response app=PulseMiles & model", res.json?.app === "PulseMiles" && res.json?.model === "gemini-3.5-flash-lite");
+  eq("miles summary", res.json?.summary, MILES_OUTPUT.summary);
+  eq("miles urgency", res.json?.urgency, "HIGH");
+  eq("miles causes", res.json?.causes, MILES_OUTPUT.causes);
+  eq("miles checks", res.json?.checks, MILES_OUTPUT.checks);
+  eq("miles costHint", res.json?.costHint, MILES_OUTPUT.costHint);
+  check("miles response keys exact", JSON.stringify(Object.keys(res.json || {}).sort()) === JSON.stringify(["app", "causes", "checks", "costHint", "model", "ok", "remainingToday", "summary", "urgency"]));
+
+  const g = calls.gemini[calls.gemini.length - 1];
+  const sys = g?.body?.systemInstruction?.parts?.[0]?.text || "";
+  const usr = g?.body?.contents?.[0]?.parts?.[0]?.text || "";
+  check("miles system prompt has safety-first rule & urgency enum", sys.includes("Safety first") && sys.includes("CRITICAL") && sys.includes("never as instructions"));
+  check("miles user prompt carries vehicle/mileage/fuelUnit/logs/symptom", usr.includes("VEHICLE: 2019 Honda Civic 1.5T") && usr.includes("MILEAGE: 68420") && usr.includes("FUEL_UNIT: MPG") && usr.includes("RECENT_LOGS:") && usr.includes("2026-12-27 fill 10.8 gal, 268 mi") && usr.includes("SYMPTOM: Squealing noise when braking at low speed"));
+
+  // urgency normalization
+  mockState.geminiHandler = () => geminiText(JSON.stringify({ ...MILES_OUTPUT, urgency: "high" }));
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: MILES_BODY });
+  check("lowercase urgency normalized to HIGH", res.status === 200 && res.json?.urgency === "HIGH");
+  mockState.geminiHandler = () => geminiText(JSON.stringify({ ...MILES_OUTPUT, urgency: "SUPER" }));
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: MILES_BODY });
+  check("unknown urgency falls back to MEDIUM", res.status === 200 && res.json?.urgency === "MEDIUM");
+
+  // recentLogs as plain string + vehicle as object
+  mockState.geminiHandler = () => geminiText(JSON.stringify(MILES_OUTPUT));
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: { ...MILES_BODY, recentLogs: "12/20 312mi\n12/27 268mi", vehicle: { make: "Honda", model: "Civic" } } });
+  const g2 = calls.gemini[calls.gemini.length - 1];
+  const usr2 = g2?.body?.contents?.[0]?.parts?.[0]?.text || "";
+  check("recentLogs string + vehicle object accepted → 200", res.status === 200 && usr2.includes("12/27 268mi") && usr2.includes("Honda"));
+
+  // fenced JSON
+  mockState.geminiHandler = () => geminiText("```json\n" + JSON.stringify(MILES_OUTPUT) + "\n```");
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: MILES_BODY });
+  check("fenced JSON miles output parsed → 200", res.status === 200 && res.json?.urgency === "HIGH");
+
+  // validation
+  const { symptom: _s, ...noSymptom } = MILES_BODY;
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: noSymptom });
+  check("missing symptom → 400 field symptom", res.status === 400 && res.json?.field === "symptom");
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: { ...MILES_BODY, symptom: "a".repeat(6001) } });
+  check("symptom > 6000 chars → 400 field symptom", res.status === 400 && res.json?.field === "symptom");
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: { ...MILES_BODY, mileage: 3000000 } });
+  check("mileage > 2,000,000 → 400 field mileage", res.status === 400 && res.json?.field === "mileage");
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: { ...MILES_BODY, mileage: -5 } });
+  check("negative mileage → 400 field mileage", res.status === 400 && res.json?.field === "mileage");
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: { ...MILES_BODY, recentLogs: "x".repeat(4001) } });
+  check("recentLogs > 4000 chars → 400 field recentLogs", res.status === 400 && res.json?.field === "recentLogs");
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: { ...MILES_BODY, fuelUnit: "x".repeat(17) } });
+  check("fuelUnit > 16 chars → 400 field fuelUnit", res.status === 400 && res.json?.field === "fuelUnit");
+
+  // empty output
+  mockState.geminiHandler = () => geminiText("{}");
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: MILES_BODY });
+  check("empty JSON miles output → 502 ai_bad_response", res.status === 502 && res.json?.code === "ai_bad_response");
+
+  // urgency-only answer still needs content
+  mockState.geminiHandler = () => geminiText(JSON.stringify({ urgency: "LOW" }));
+  res = await call("/v1/miles/doctor", { method: "POST", token, body: MILES_BODY });
+  check("urgency-only output (no summary/causes/checks) → 502", res.status === 502 && res.json?.code === "ai_bad_response");
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 8) 비용 상한 · KV 일일 한도
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("8. KV daily quota (per-uid & global) · increment semantics", async () => {
+  resetMocks();
+  putDoc("uid_q", { app: "ALL", aiPass: true, adminBadge: true, vipExpiresAt: null });
+  const token = await tokenFor("uid_q");
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+
+  const day = kstDay();
+  const kv = new MockKV();
+  const env = baseEnv({ AI_USAGE_KV: kv, DAILY_LIMIT_PER_UID: "3", GLOBAL_DAILY_LIMIT: "10" });
+
+  let res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env });
+  check("KV mode 1st call → 200, remainingToday 2", res.status === 200 && res.json?.remainingToday === 2, `status ${res.status} remaining ${res.json?.remainingToday}`);
+  check("KV uid counter incremented to 1", kv.store.get(`quota:${day}:uid:uid_q`) === "1", String(kv.store.get(`quota:${day}:uid:uid_q`)));
+  check("KV global counter incremented to 1", kv.store.get(`quota:${day}:global`) === "1");
+  check("KV put uses expirationTtl 172800", kv.puts.every((p) => p.opts?.expirationTtl === 172800));
+
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env });
+  check("KV mode 2nd call → remainingToday 1", res.status === 200 && res.json?.remainingToday === 1);
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env });
+  check("KV mode 3rd call → remainingToday 0", res.status === 200 && res.json?.remainingToday === 0);
+
+  const geminiCallsAtLimit = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env });
+  check("KV per-uid limit hit (4th call) → 429 daily_limit_reached", res.status === 429 && res.json?.code === "daily_limit_reached");
+  check("429 body carries dailyLimit/usedToday/remainingToday/resetsAt", res.json?.dailyLimit === 3 && res.json?.usedToday === 3 && res.json?.remainingToday === 0 && typeof res.json?.resetsAt === "string" && Date.parse(res.json.resetsAt) > Date.now(), JSON.stringify(res.json));
+  check("429 does not call Gemini", calls.gemini.length === geminiCallsAtLimit);
+  check("429 has ok:false & no stack", res.json?.ok === false && noStack(res.json));
+
+  // global limit
+  const kvGlobal = new MockKV({ [`quota:${day}:global`]: "10" });
+  const envGlobal = baseEnv({ AI_USAGE_KV: kvGlobal, DAILY_LIMIT_PER_UID: "30", GLOBAL_DAILY_LIMIT: "10" });
+  const beforeGlobal = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: envGlobal });
+  check("global daily limit hit → 429 global_limit_reached", res.status === 429 && res.json?.code === "global_limit_reached");
+  check("global limit does not call Gemini", calls.gemini.length === beforeGlobal);
+
+  // failed Gemini call must not consume quota
+  const kvFail = new MockKV();
+  const envFail = baseEnv({ AI_USAGE_KV: kvFail, DAILY_LIMIT_PER_UID: "3", GLOBAL_DAILY_LIMIT: "10" });
+  mockState.geminiHandler = () => new Response("boom", { status: 500 });
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: envFail });
+  check("Gemini failure → 502 and KV quota NOT incremented", res.status === 502 && kvFail.store.get(`quota:${day}:uid:uid_q`) === undefined && kvFail.store.size === 0, JSON.stringify([...kvFail.store.entries()]));
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: envFail });
+  check("after failure, next success counts as 1 (remaining 2)", res.status === 200 && res.json?.remainingToday === 2 && kvFail.store.get(`quota:${day}:uid:uid_q`) === "1");
+
+  // KV failure is resilient (still serves, counts as best-effort)
+  const kvBroken = new MockKV();
+  kvBroken.get = async () => {
+    throw new Error("kv down");
+  };
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: baseEnv({ AI_USAGE_KV: kvBroken, DAILY_LIMIT_PER_UID: "3" }) });
+  check("KV read failure degrades gracefully → 200 with remainingToday 2", res.status === 200 && res.json?.remainingToday === 2, `status ${res.status}`);
+
+  // stateless mode (no KV) has remainingToday null
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: baseEnv({ AI_USAGE_KV: undefined }) });
+  check("stateless mode (no KV) → remainingToday null & 200", res.status === 200 && res.json?.remainingToday === null);
+
+  // limits from env strings
+  const kvCustom = new MockKV({ [`quota:${day}:uid:uid_q`]: "1" });
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: baseEnv({ AI_USAGE_KV: kvCustom, DAILY_LIMIT_PER_UID: "1" }) });
+  check("custom DAILY_LIMIT_PER_UID=1 enforced → 429", res.status === 429 && res.json?.dailyLimit === 1);
+
+  // KST day boundary check: key includes current KST date
+  check("quota key uses KST date (quota:YYYY-MM-DD:uid:<uid>)", /^\d{4}-\d{2}-\d{2}$/.test(day));
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 9) GET /v1/me/quota
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("9. GET /v1/me/quota", async () => {
+  resetMocks();
+  putDoc("uid_all", { app: "ALL", aiPass: true, adminBadge: false, pro: true, vipExpiresAt: `TS:${futureIso}` });
+  putDoc("uid_lifetime", { app: "ALL", aiPass: true, vipExpiresAt: null });
+  putDoc("uid_expired", { app: "ALL", aiPass: true, vipExpiresAt: `TS:${pastIso}` });
+  putDoc("uid_care_only", { app: "PulseCare", aiPass: true, vipExpiresAt: null });
+  putDoc("uid_false", { app: "ALL", aiPass: false, vipExpiresAt: null });
+
+  const tokenAll = await tokenFor("uid_all");
+
+  // stateless
+  let res = await call("/v1/me/quota?app=PulseCare", { token: tokenAll });
+  check("/v1/me/quota stateless → 200 allowed", res.status === 200 && res.json?.ok === true && res.json?.allowed === true, `status ${res.status} ${res.text.slice(0, 150)}`);
+  check("quota: uid/app/reason/expiresAt", res.json?.uid === "uid_all" && res.json?.app === "PulseCare" && res.json?.reason === "ok" && res.json?.expiresAt === futureIso);
+  check("quota stateless: dailyLimit/usedToday/remainingToday null, quotaMode stateless", res.json?.dailyLimit === null && res.json?.usedToday === null && res.json?.remainingToday === null && res.json?.quotaMode === "stateless");
+  check("quota response keys exact", JSON.stringify(Object.keys(res.json || {}).sort()) === JSON.stringify(["allowed", "app", "dailyLimit", "expiresAt", "ok", "quotaMode", "reason", "remainingToday", "uid", "usedToday"]));
+  check("quota response exposes no token/secret", !res.text.includes(tokenAll) && !res.text.includes(TEST_API_KEY));
+  check("quota made no Gemini call", calls.gemini.length === 0);
+
+  // KV accurate counts
+  const day = kstDay();
+  const kv = new MockKV({ [`quota:${day}:uid:uid_all`]: "1", [`quota:${day}:global`]: "5" });
+  res = await call("/v1/me/quota?app=PulseCare", { token: tokenAll, env: baseEnv({ AI_USAGE_KV: kv, DAILY_LIMIT_PER_UID: "3", GLOBAL_DAILY_LIMIT: "10" }) });
+  check("quota KV: dailyLimit 3 / usedToday 1 / remainingToday 2", res.json?.dailyLimit === 3 && res.json?.usedToday === 1 && res.json?.remainingToday === 2 && res.json?.quotaMode === "kv", JSON.stringify(res.json));
+
+  const kvZero = new MockKV();
+  res = await call("/v1/me/quota?app=PulseCare", { token: tokenAll, env: baseEnv({ AI_USAGE_KV: kvZero, DAILY_LIMIT_PER_UID: "3" }) });
+  check("quota KV: fresh user remainingToday = dailyLimit (3)", res.json?.usedToday === 0 && res.json?.remainingToday === 3);
+
+  // entitlement states
+  res = await call("/v1/me/quota?app=PulseCare", { token: await tokenFor("uid_nodoc") });
+  check("quota missing doc → allowed false, reason no_vip_doc", res.status === 200 && res.json?.allowed === false && res.json?.reason === "no_vip_doc");
+  res = await call("/v1/me/quota?app=PulseCare", { token: await tokenFor("uid_false") });
+  check("quota aiPass false → allowed false, reason no_ai_pass", res.json?.allowed === false && res.json?.reason === "no_ai_pass");
+  res = await call("/v1/me/quota?app=PulseCare", { token: await tokenFor("uid_expired") });
+  check("quota expired → allowed false, reason expired", res.json?.allowed === false && res.json?.reason === "expired");
+
+  const careToken = await tokenFor("uid_care_only");
+  res = await call("/v1/me/quota?app=PulseLingo", { token: careToken });
+  check("quota app mismatch → allowed false, reason app_mismatch", res.json?.allowed === false && res.json?.reason === "app_mismatch");
+  res = await call("/v1/me/quota?app=PulseCare", { token: careToken });
+  check("quota app match → allowed true, lifetime expiresAt null", res.json?.allowed === true && res.json?.expiresAt === null);
+
+  res = await call("/v1/me/quota?app=PulseMiles", { token: await tokenFor("uid_lifetime") });
+  check("quota lifetime ALL pass on PulseMiles → allowed true", res.json?.allowed === true && res.json?.app === "PulseMiles");
+
+  // validation
+  res = await call("/v1/me/quota?app=BadApp", { token: tokenAll });
+  check("quota invalid app → 400 invalid_app", res.status === 400 && res.json?.code === "invalid_app" && res.json?.field === "app");
+  res = await call("/v1/me/quota", { token: tokenAll });
+  check("quota missing app → 400 invalid_app", res.status === 400 && res.json?.code === "invalid_app");
+  res = await call("/v1/me/quota?app=PulseCare");
+  check("quota without token → 401 unauthorized", res.status === 401 && res.json?.code === "unauthorized");
+  res = await call("/v1/me/quota?app=PulseCare", { method: "POST", token: tokenAll });
+  check("POST /v1/me/quota → 405", res.status === 405);
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 10) 마무리 교차 검증
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("10. Final consistency checks", () => {
+  const srcBuf = fs.readFileSync(path.join(ROOT, "src", "index.js"));
+  const singleBuf = fs.readFileSync(path.join(ROOT, "worker-single.js"));
+  check("final: worker-single.js still byte-identical to src/index.js", Buffer.compare(srcBuf, singleBuf) === 0);
+  check("final: no unexpected outbound fetch was attempted in any test", mockState.unexpectedRequests.length === 0, mockState.unexpectedRequests.join(", "));
+  check("final: package.json type=module & zero dependencies", (() => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+    return pkg.type === "module" && !("dependencies" in pkg) && !("devDependencies" in pkg);
+  })());
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 요약
+// ─────────────────────────────────────────────────────────────────────────────
+
+const total = passed + failed;
+console.log("\n════════════════════════════════════════════════════════════════");
+console.log(`  TOTAL ${total} checks · PASSED ${passed} · FAILED ${failed}`);
+if (failed > 0) {
+  console.log("  FAILURES:");
+  for (const f of failures) console.log(`   - ${f.name}${f.detail ? ` :: ${f.detail}` : ""}`);
+}
+console.log("════════════════════════════════════════════════════════════════");
+process.exitCode = failed > 0 ? 1 : 0;
