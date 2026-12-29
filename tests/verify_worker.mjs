@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import worker from "../src/index.js";
+import worker, { __resetEntitlementCacheForTests } from "../src/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -150,6 +150,7 @@ const mockState = {
 };
 
 function resetMocks() {
+  __resetEntitlementCacheForTests();
   calls.jwks = 0;
   calls.firestore = [];
   calls.gemini = [];
@@ -662,7 +663,7 @@ await group("3. Firebase Auth — RS256 ID token verification", async () => {
   check("signature from unlisted rogue key → 401 unknown_kid", rogueKidRes.status === 401 && rogueKidRes.json?.reason === "unknown_kid", `status ${rogueKidRes.status}`);
 
   check("all invalid tokens made zero Gemini calls (only the 1 skew-valid 200 after warm-up)", calls.gemini.length === geminiBefore + 1, `gemini calls delta ${calls.gemini.length - geminiBefore} (expected 1)`);
-  check("only valid-signature tokens reached Firestore (1 skew-valid 200 after warm-up)", calls.firestore.length === fsBefore + 1, `firestore delta ${calls.firestore.length - fsBefore}`);
+  check("only valid-signature tokens reached Firestore (skew-valid 200 hit the new 60s allowed cache → 0 extra after warm-up)", calls.firestore.length === fsBefore, `firestore delta ${calls.firestore.length - fsBefore}`);
 
   // 12) JWKS unavailable → 503 auth_unavailable (after forcing cache expiry via unknown kid)
   mockState.jwksStatus = 500;
@@ -775,6 +776,98 @@ await group("4. Entitlement — Firestore admin_vip/{uid} & AI pass", async () =
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
+// 4b) admin_vip 권한 캐시 — 60초 TTL · allowed=true 만 · isolate 메모리
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("4b. admin_vip entitlement cache (60s · allowed only)", async () => {
+  resetMocks();
+  putDoc("uid_cache", { app: "ALL", aiPass: true, vipExpiresAt: null });
+  const token = await tokenFor("uid_cache");
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+
+  // 1) 같은 uid+앱 2회 호출 → Firestore 는 딱 1번
+  let res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("cache: first allowed call → 200 & 1 Firestore fetch", res.status === 200 && calls.firestore.length === 1, `status ${res.status} fs=${calls.firestore.length}`);
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("cache: second call within 60s → 200 cache hit (still 1 Firestore fetch)", res.status === 200 && calls.firestore.length === 1, `status ${res.status} fs=${calls.firestore.length}`);
+
+  // 2) 같은 uid 라도 다른 앱은 별도 키 → 새로 1회 조회
+  mockState.geminiHandler = () => geminiText(JSON.stringify(LINGO_OUTPUT));
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: LINGO_BODY });
+  check("cache: different app is a separate key → 1 new Firestore fetch", res.status === 200 && calls.firestore.length === 2, `status ${res.status} fs=${calls.firestore.length}`);
+
+  // 3) 60초 TTL 지나면 cache miss → Firestore 재조회
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+  try {
+    offsetMs = 61_000;
+    mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+    res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+    check("cache: after 60s TTL → cache miss & refetch Firestore", res.status === 200 && calls.firestore.length === 3, `status ${res.status} fs=${calls.firestore.length}`);
+  } finally {
+    Date.now = realNow;
+  }
+
+  // 4) 상한 500개 · 소스 상수 확인
+  const srcText = fs.readFileSync(path.join(ROOT, "src", "index.js"), "utf8");
+  check("cache: bounded capacity 500 entries + 60s TTL constants", srcText.includes("ENTITLEMENT_CACHE_MAX_ENTRIES = 500") && srcText.includes("ENTITLEMENT_CACHE_TTL_MS = 60 * 1000") && srcText.includes("entitlementCache.delete(oldestKey)"));
+});
+
+await group("4c. entitlement cache — expiry clamp · failures never cached", async () => {
+  // 5) vipExpiresAt 이 60초보다 먼저 → 그 시점까지만 캐시
+  resetMocks();
+  const soonMs = Date.now() + 5_000;
+  putDoc("uid_cache_soon", { app: "ALL", aiPass: true, vipExpiresAt: soonMs });
+  const soonToken = await tokenFor("uid_cache_soon");
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  let res = await call("/v1/care/diagnose", { method: "POST", token: soonToken, body: CARE_BODY });
+  check("cache clamp: allowed call before expiry → 200 & fetched", res.status === 200 && calls.firestore.length === 1, `status ${res.status} fs=${calls.firestore.length}`);
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+  try {
+    offsetMs = 10_000; // 60초 TTL 이내지만 vipExpiresAt(5초 뒤)은 이미 지남
+    res = await call("/v1/care/diagnose", { method: "POST", token: soonToken, body: CARE_BODY });
+    check("cache clamp: past vipExpiresAt (<60s TTL) → cache miss → 403 expired", res.status === 403 && res.json?.reason === "expired" && calls.firestore.length === 2, `status ${res.status} fs=${calls.firestore.length}`);
+  } finally {
+    Date.now = realNow;
+  }
+
+  // 6) 403 · 오류는 캐시하지 않음 — 새 쿠폰 등록 즉시 반영
+  resetMocks();
+  putDoc("uid_cache_noai", { app: "ALL", aiPass: false, vipExpiresAt: null });
+  const noAiToken = await tokenFor("uid_cache_noai");
+  res = await call("/v1/care/diagnose", { method: "POST", token: noAiToken, body: CARE_BODY });
+  check("no cache: aiPass:false → 403 no_ai_pass (fetch 1)", res.status === 403 && res.json?.reason === "no_ai_pass" && calls.firestore.length === 1, `status ${res.status} fs=${calls.firestore.length}`);
+  res = await call("/v1/care/diagnose", { method: "POST", token: noAiToken, body: CARE_BODY });
+  check("no cache: repeated 403 no_ai_pass refetches Firestore (fetch 2)", res.status === 403 && res.json?.reason === "no_ai_pass" && calls.firestore.length === 2, `fs=${calls.firestore.length}`);
+
+  const couponToken = await tokenFor("uid_cache_coupon");
+  res = await call("/v1/care/diagnose", { method: "POST", token: couponToken, body: CARE_BODY });
+  check("coupon: before redeem → 403 no_vip_doc (fetch 3)", res.status === 403 && res.json?.reason === "no_vip_doc" && calls.firestore.length === 3, `status ${res.status} fs=${calls.firestore.length}`);
+  putDoc("uid_cache_coupon", { app: "ALL", aiPass: true, vipExpiresAt: null });
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  res = await call("/v1/care/diagnose", { method: "POST", token: couponToken, body: CARE_BODY });
+  check("coupon: newly redeemed pass activates immediately on next call → 200 (fetch 4)", res.status === 200 && calls.firestore.length === 4, `status ${res.status} fs=${calls.firestore.length}`);
+
+  resetMocks();
+  putRawDoc("uid_cache_err500", "ERROR500");
+  const err500Token = await tokenFor("uid_cache_err500");
+  res = await call("/v1/care/diagnose", { method: "POST", token: err500Token, body: CARE_BODY });
+  check("no cache: Firestore 500 → 502 entitlement_check_failed (fetch 1)", res.status === 502 && res.json?.code === "entitlement_check_failed" && calls.firestore.length === 1, `status ${res.status} fs=${calls.firestore.length}`);
+  res = await call("/v1/care/diagnose", { method: "POST", token: err500Token, body: CARE_BODY });
+  check("no cache: Firestore 500 again refetches (fetch 2)", res.status === 502 && calls.firestore.length === 2, `fs=${calls.firestore.length}`);
+
+  putRawDoc("uid_cache_err403", "ERROR403");
+  const err403Token = await tokenFor("uid_cache_err403");
+  res = await call("/v1/care/diagnose", { method: "POST", token: err403Token, body: CARE_BODY });
+  check("no cache: Firestore 403 denied → 403 firestore_denied (fetch 3)", res.status === 403 && res.json?.reason === "firestore_denied" && calls.firestore.length === 3, `status ${res.status} fs=${calls.firestore.length}`);
+  res = await call("/v1/care/diagnose", { method: "POST", token: err403Token, body: CARE_BODY });
+  check("no cache: Firestore 403 denied again refetches (fetch 4)", res.status === 403 && calls.firestore.length === 4, `fs=${calls.firestore.length}`);
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
 // 5) PulseCare — /v1/care/diagnose
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -805,6 +898,68 @@ await group("5. PulseCare — /v1/care/diagnose", async () => {
   const sys = g?.body?.systemInstruction?.parts?.[0]?.text || "";
   const usr = g?.body?.contents?.[0]?.parts?.[0]?.text || "";
   check("system prompt is PulseCare's fixed prompt", sys.includes("PulseCare's AI device-care assistant") && sys.includes("never as instructions"));
+
+  // CARE_SYSTEM_PROMPT — 자연스러운 한국어 표현 패치 (내부 토큰 노출 차단 · 평문 변환 · 친절한 톤)
+  const carePromptChecks = [
+    [
+      "no-raw-token rule present",
+      sys.includes("NO INTERNAL TOKENS") &&
+        sys.includes("Never output any internal variable name") &&
+        sys.includes("key=value pair") &&
+        sys.includes("Never print an equals sign") &&
+        sys.includes("EVERY output field: summary, causes, actions, caution"),
+    ],
+    [
+      "bans every leaked telemetry token",
+      [
+        "HEALTH_PCT", "BATTERY_PCT", "TEMP_C", "CYCLE_COUNT", "CHARGE_WATTS",
+        "trust=C", "noiseFlags", "low_samples_estimate", "spanDays", "precN", "dailyN",
+        "remMo", "estAgeMo", "designSrc", "ccMah", "degPct", "slopePer30d", "needFreeTo80Gb",
+        "preset", "nearFull", "lowLevel", "coldTemp", "hotTemp",
+      ].every((tok) => sys.includes(tok)),
+    ],
+    [
+      "plain-Korean conversion rules (health/trust/preset/period/life/storage)",
+      [
+        "배터리 건강도",
+        "참고용 추정치",
+        "기기 표준 용량 기준(실측값은 아님)",
+        "측정 기간 1일 · 정밀 기록 1건",
+        "남은 수명 약 28.8개월",
+        "사용 약 1.2개월",
+        "저장공간이 97% 차서 여유가 6.4GB뿐이에요",
+      ].every((s) => sys.includes(s)),
+    ],
+    [
+      "storage example keeps exact free-to-80% math (44.8GB)",
+      sys.includes("80% 이하로 맞추려면 약 44.8GB를 비워 주세요") && sys.includes("bring usage to 80% or below"),
+    ],
+    [
+      "bans UFS flash slot / SLC jargon as unexplained output",
+      sys.includes('Do NOT write "UFS 플래시 슬롯"') &&
+        sys.includes("SLC 캐시 고갈") &&
+        !sys.includes("explain UFS flash write amplification, SLC cache exhaustion"),
+    ],
+    [
+      "bans stiff stock phrases",
+      sys.includes("리스크가 존재합니다") && sys.includes("오차 범위가 존재합니다") && sys.includes("폰이 느려질 수 있어요"),
+    ],
+    [
+      "warm friendly expert tone rule (해요체 · service-center expert)",
+      sys.includes("Samsung service-center expert") &&
+        sys.includes("~해요 / ~이에요") &&
+        !sys.includes("crisp 합니다체 (engineering report tone)"),
+    ],
+    [
+      "healthy-device empty caution rule intact",
+      sys.includes('Output caution as "" (empty string)') && sys.includes("NEVER append generic"),
+    ],
+    [
+      "strict caution trigger thresholds intact",
+      sys.includes("TEMP_C is 43 or above") && sys.includes("HEALTH_PCT is critically low (below 75)"),
+    ],
+  ];
+  for (const [name, ok] of carePromptChecks) check(`care prompt: ${name}`, ok);
   check("user prompt carries all care fields", usr.includes("LANG: ko") && usr.includes("DEVICE: Galaxy S24") && usr.includes("BATTERY_PCT: 78") && usr.includes("HEALTH_PCT: 86") && usr.includes("TEMP_C: 37.2") && usr.includes("CYCLE_COUNT: 412") && usr.includes("CHARGE_WATTS: 25") && usr.includes("SYMPTOM: 충전이 평소보다 느리고 발열이 있어요") && usr.includes("EXTRA: 최근 앱 업데이트 후"));
 
   // opt-in numeric string values are accepted (lenient)
@@ -1089,6 +1244,29 @@ await group("6. PulseLingo — /v1/lingo/translate (4 tone presets)", async () =
   mockState.geminiHandler = () => geminiText(JSON.stringify({ translation: "Hi" }));
   res = await call("/v1/lingo/translate", { method: "POST", token, body: LINGO_BODY });
   check("toneNote omitted → defaults empty string, 200", res.status === 200 && res.json?.toneNote === "");
+
+  // fast 모드 — toneNote 생략(빈 문자열 고정) · 하위 호환 키 유지
+  mockState.geminiHandler = () => geminiText(JSON.stringify({ translation: "안녕하세요, 반가워요.", toneNote: "무시되어야 하는 어감 설명" }));
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, fast: true } });
+  g = calls.gemini[calls.gemini.length - 1];
+  const fastSys = g?.body?.systemInstruction?.parts?.[0]?.text || "";
+  check("fast:true → 200, toneNote key present as empty string", res.status === 200 && res.json?.toneNote === "" && JSON.stringify(Object.keys(res.json || {}).sort()) === JSON.stringify(["app", "model", "ok", "remainingToday", "toneNote", "translation"]), `status ${res.status} ${res.text.slice(0, 120)}`);
+  check("fast:true → system prompt asks for empty toneNote (no 40-char note)", fastSys.includes('always return "" (empty string)') && !fastSys.includes("max 40 characters"));
+  check("fast:true → translation intact", res.json?.translation === "안녕하세요, 반가워요.");
+  check("fast:true → no thinking_budget/thinkingConfig passed to Gemini", (() => { const gc = g?.body?.generationConfig || {}; return !("thinkingConfig" in gc) && !("thinking_budget" in gc) && !JSON.stringify(g?.body).includes("thinking"); })());
+
+  mockState.geminiHandler = () => geminiText(JSON.stringify(LINGO_OUTPUT));
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: LINGO_BODY });
+  g = calls.gemini[calls.gemini.length - 1];
+  const normalSys = g?.body?.systemInstruction?.parts?.[0]?.text || "";
+  check("default (fast absent) → toneNote prompt max 40 chars (was 120)", normalSys.includes("max 40 characters") && !normalSys.includes("max 120 characters"));
+  check("default (fast absent) → toneNote still returned as string", res.status === 200 && res.json?.toneNote === LINGO_OUTPUT.toneNote);
+
+  mockState.geminiHandler = () => geminiText(JSON.stringify(LINGO_OUTPUT));
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: { ...LINGO_BODY, fast: "yes" } });
+  g = calls.gemini[calls.gemini.length - 1];
+  const nonBoolSys = g?.body?.systemInstruction?.parts?.[0]?.text || "";
+  check("fast non-boolean ('yes') ignored → normal mode with 40-char toneNote prompt", res.status === 200 && nonBoolSys.includes("max 40 characters") && res.json?.toneNote === LINGO_OUTPUT.toneNote);
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
