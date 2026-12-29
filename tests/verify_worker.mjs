@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import worker, { __resetEntitlementCacheForTests } from "../src/index.js";
+import worker, { __resetEntitlementCacheForTests, __resetModelCooldownForTests } from "../src/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -151,6 +151,7 @@ const mockState = {
 
 function resetMocks() {
   __resetEntitlementCacheForTests();
+  __resetModelCooldownForTests();
   calls.jwks = 0;
   calls.firestore = [];
   calls.gemini = [];
@@ -243,6 +244,7 @@ globalThis.fetch = async (input, init = {}) => {
       headers: Object.fromEntries(headers.entries()),
       body: JSON.parse(init.body),
       hasSignal: Boolean(init.signal),
+      signal: init.signal,
     });
     return mockState.geminiHandler({ url, headers, body: init.body });
   }
@@ -486,8 +488,12 @@ await group("2. /health · routing · CORS", async () => {
     service: "pulse-ai-proxy",
     apps: ["PulseCare", "PulseLingo", "PulseMiles"],
     model: "gemini-3.5-flash-lite",
+    fallbackModels: ["gemini-3.1-flash-lite"],
     kvQuota: false,
   });
+  eq("/health exposes free backup models list", health.json?.fallbackModels, ["gemini-3.1-flash-lite"]);
+  check("/health model is still the primary gemini-3.5-flash-lite", health.json?.model === "gemini-3.5-flash-lite");
+  check("/health fallbackModels offers zero paid-model escalation", Array.isArray(health.json?.fallbackModels) && health.json.fallbackModels.every((m) => m.endsWith("-flash-lite")));
   check("/health exposes zero secrets", !health.text.includes(TEST_API_KEY) && !health.text.includes("GEMINI_API_KEY"));
   check("/health content-type is JSON", (health.headers.get("content-type") || "").includes("application/json"));
   check("/health cache-control no-store", (health.headers.get("cache-control") || "").includes("no-store"));
@@ -496,6 +502,7 @@ await group("2. /health · routing · CORS", async () => {
 
   const healthModel = await call("/health", { env: baseEnv({ GEMINI_MODEL: "gemini-3.8-flash" }) });
   check("GEMINI_MODEL env override reflected in /health", healthModel.json?.model === "gemini-3.8-flash");
+  eq("GEMINI_MODEL override keeps fallbackModels constant", healthModel.json?.fallbackModels, ["gemini-3.1-flash-lite"]);
   const healthBadModel = await call("/health", { env: baseEnv({ GEMINI_MODEL: "evil/model?x=1" }) });
   check("invalid GEMINI_MODEL falls back to default", healthBadModel.json?.model === "gemini-3.5-flash-lite");
   const healthKv = await call("/health", { env: baseEnv({ AI_USAGE_KV: new MockKV() }) });
@@ -1092,11 +1099,12 @@ await group("5. PulseCare — /v1/care/diagnose", async () => {
   check("Gemini 400 → NO retry(1회) · 502 ai_upstream_error (HTTP 400)", res.status === 502 && res.json?.code === "ai_upstream_error" && res.json?.message === `${UPSTREAM_MSG} (HTTP 400)` && calls.gemini.length - gBefore === 1, `status ${res.status} msg ${res.json?.message} calls ${calls.gemini.length - gBefore}`);
   check("400 원문 본문/키 never leaked to client", !res.text.includes("UPSTREAM_BAD_REQUEST_BODY") && !res.text.includes(TEST_API_KEY));
 
-  // 429 → 재시도 없음 → ai_rate_limited
+  // 429 → primary 쿨다운 + 무료 백업 우회, 둘 다 429 면 429 ai_rate_limited (모델당 1회 · 총 2회)
   mockState.geminiHandler = () => new Response("rate limited", { status: 429 });
   gBefore = calls.gemini.length;
   res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
-  check("Gemini 429 → NO retry(1회) · 429 ai_rate_limited", res.status === 429 && res.json?.code === "ai_rate_limited" && calls.gemini.length - gBefore === 1, `status ${res.status} calls ${calls.gemini.length - gBefore}`);
+  check("Gemini 429 on primary+fallback → 429 ai_rate_limited (각 1회 · 총 2회)", res.status === 429 && res.json?.code === "ai_rate_limited" && calls.gemini.length - gBefore === 2, `status ${res.status} calls ${calls.gemini.length - gBefore}`);
+  __resetModelCooldownForTests(); // 뒤 테스트가 쿨다운 상태에 영향받지 않도록 초기화
 
   // 401/403 → 재시도 없음 → ai_not_configured
   for (const st of [401, 403]) {
@@ -1157,6 +1165,173 @@ await group("5. PulseCare — /v1/care/diagnose", async () => {
 
   // key must never be in response headers
   check("response headers carry no x-goog-api-key", !JSON.stringify(Object.fromEntries(res.headers.entries())).includes(TEST_API_KEY));
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 5b) 무료 백업 모델 자동 우회 — HTTP 429 · 25초 쿨다운 · 20초 공유 마감
+// ═════════════════════════════════════════════════════════════════════════════
+
+await group("5b. Free-tier backup model fallback on HTTP 429 (25s cooldown)", async () => {
+  resetMocks();
+  putDoc("uid_all", { app: "ALL", aiPass: true, adminBadge: true, vipExpiresAt: null });
+  const token = await tokenFor("uid_all");
+
+  const PRIMARY = "gemini-3.5-flash-lite";
+  const BACKUP = "gemini-3.1-flash-lite";
+  const geminiUrl = (model) => `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const callsSince = (n) => calls.gemini.slice(n);
+
+  // 1) 기본 200 → primary 사용, 백업 미호출 (1회 fetch)
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  let before = calls.gemini.length;
+  let res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  let made = callsSince(before);
+  check("fallback: primary 200 → 200 with model=primary", res.status === 200 && res.json?.model === PRIMARY, `status ${res.status} model ${res.json?.model}`);
+  check("fallback: primary 200 → exactly 1 fetch to primary, backup untouched", made.length === 1 && made[0].url === geminiUrl(PRIMARY), made.map((c) => c.url).join(", "));
+
+  // 2) primary 429 → 즉시 백업 모델로 우회 → 200 + model=백업 (총 2회 · 같은 AbortSignal · 백오프 없음)
+  mockState.geminiHandler = ({ url }) =>
+    url === geminiUrl(PRIMARY) ? new Response("QUOTA_DETAIL_SECRET_" + TEST_API_KEY, { status: 429 }) : geminiText(JSON.stringify(CARE_OUTPUT));
+  before = calls.gemini.length;
+  const t429 = Date.now();
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  const elapsed429 = Date.now() - t429;
+  made = callsSince(before);
+  check("fallback: primary 429 → immediately falls back to gemini-3.1-flash-lite → 200", res.status === 200 && res.json?.ok === true && res.json?.model === BACKUP, `status ${res.status} model ${res.json?.model} ${res.text.slice(0, 120)}`);
+  check("fallback: primary 429 → 2 fetches in order [primary, backup] (no retry/backoff on 429)", made.length === 2 && made[0].url === geminiUrl(PRIMARY) && made[1].url === geminiUrl(BACKUP), made.map((c) => c.url).join(", "));
+  check("fallback: both attempts share ONE AbortController signal (single 20s deadline)", Boolean(made[0].signal) && made[0].signal === made[1].signal);
+  check("fallback: response has no upstream 429 body / key leak", !res.text.includes("QUOTA_DETAIL_SECRET") && !res.text.includes(TEST_API_KEY));
+  check("fallback: response keys unchanged (model reports the backup that actually answered)", JSON.stringify(Object.keys(res.json || {}).sort()) === JSON.stringify(["actions", "app", "causes", "caution", "model", "ok", "remainingToday", "summary"]));
+  check("fallback: 429→backup round-trip is immediate (< 550ms, no backoff sleep)", elapsed429 < 550, `${elapsed429}ms`);
+
+  // 3) 25초 쿨다운: 다음 호출은 쿨다운된 primary 를 건너뛰고 백업으로 바로 1회
+  before = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  made = callsSince(before);
+  check("cooldown: next call within 25s skips cooled primary → 1 fetch directly to backup", res.status === 200 && res.json?.model === BACKUP && made.length === 1 && made[0].url === geminiUrl(BACKUP), `status ${res.status} model ${res.json?.model} calls ${made.map((c) => c.url).join(", ")}`);
+
+  // 4) 24.9초 경과에도 아직 쿨다운 → 백업 직행 / 25초 경과 후 primary 자동 재시도
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+  try {
+    offsetMs = 24_900;
+    before = calls.gemini.length;
+    res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+    made = callsSince(before);
+    check("cooldown: at 24.9s primary still cooled → backup only (1 fetch)", res.status === 200 && res.json?.model === BACKUP && made.length === 1 && made[0].url === geminiUrl(BACKUP), made.map((c) => c.url).join(", "));
+
+    offsetMs = 25_001;
+    mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+    before = calls.gemini.length;
+    res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+    made = callsSince(before);
+    check("cooldown: after 25s primary is tried again automatically → model=primary (1 fetch)", res.status === 200 && res.json?.model === PRIMARY && made.length === 1 && made[0].url === geminiUrl(PRIMARY), `model ${res.json?.model} calls ${made.map((c) => c.url).join(", ")}`);
+  } finally {
+    Date.now = realNow;
+  }
+
+  // 5) 둘 다 429 → 깔끔하게 429 ai_rate_limited (원문 미노출) · 둘 다 쿨다운 상태
+  resetMocks();
+  putDoc("uid_all", { app: "ALL", aiPass: true, adminBadge: true, vipExpiresAt: null });
+  mockState.geminiHandler = () => new Response("BOTH_LIMITED_SECRET_" + TEST_API_KEY, { status: 429 });
+  before = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  made = callsSince(before);
+  check("both 429: returns 429 ai_rate_limited cleanly after primary + backup (2 fetches)", res.status === 429 && res.json?.code === "ai_rate_limited" && made.length === 2 && made[0].url === geminiUrl(PRIMARY) && made[1].url === geminiUrl(BACKUP), `status ${res.status} code ${res.json?.code} calls ${made.map((c) => c.url).join(", ")}`);
+  check("both 429: ok:false, no stack, no upstream body/key leak", res.json?.ok === false && noStack(res.json) && !res.text.includes("BOTH_LIMITED_SECRET") && !res.text.includes(TEST_API_KEY) && typeof res.json?.message === "string");
+
+  // 6) 모두 쿨다운이어도 영구 잠금하지 않고 primary 한 번은 시도 (성공 시 쿨다운 해제)
+  mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));
+  before = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  made = callsSince(before);
+  check("all cooled: still tries primary once (not locked out) → 200 model=primary", res.status === 200 && res.json?.model === PRIMARY && made.length === 1 && made[0].url === geminiUrl(PRIMARY), `status ${res.status} model ${res.json?.model} calls ${made.map((c) => c.url).join(", ")}`);
+  before = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  made = callsSince(before);
+  check("all cooled recovery: primary cooldown cleared after success → primary next call too", res.status === 200 && res.json?.model === PRIMARY && made.length === 1 && made[0].url === geminiUrl(PRIMARY), made.map((c) => c.url).join(", "));
+
+  // 7) 400/401/403/404 · 503 재시도 소진 → 429 가 아니므로 백업 우회 없음
+  const noFallbackCases = [
+    { status: 400, expectStatus: 502, expectCode: "ai_upstream_error", expectCalls: 1 },
+    { status: 401, expectStatus: 503, expectCode: "ai_not_configured", expectCalls: 1 },
+    { status: 403, expectStatus: 503, expectCode: "ai_not_configured", expectCalls: 1 },
+    { status: 404, expectStatus: 502, expectCode: "ai_upstream_error", expectCalls: 1 },
+    { status: 503, expectStatus: 502, expectCode: "ai_upstream_error", expectCalls: 2 },
+  ];
+  for (const c of noFallbackCases) {
+    __resetModelCooldownForTests();
+    mockState.geminiHandler = () => new Response(`NO_FALLBACK_${c.status}`, { status: c.status });
+    before = calls.gemini.length;
+    res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+    made = callsSince(before);
+    check(`no fallback: upstream ${c.status} → ${c.expectStatus} ${c.expectCode}, ${c.expectCalls} fetch(es), never backup model`, res.status === c.expectStatus && res.json?.code === c.expectCode && made.length === c.expectCalls && made.every((x) => x.url === geminiUrl(PRIMARY)), `status ${res.status} code ${res.json?.code} calls ${made.map((x) => x.url).join(", ")}`);
+  }
+
+  // 8) 503 → 재시도 1회(같은 primary) 중 429 → 그때 백업으로 우회 (총 3회)
+  __resetModelCooldownForTests();
+  let primaryAttempts = 0;
+  mockState.geminiHandler = ({ url }) => {
+    if (url === geminiUrl(PRIMARY)) {
+      primaryAttempts += 1;
+      return new Response("temp", { status: primaryAttempts === 1 ? 503 : 429 });
+    }
+    return geminiText(JSON.stringify(CARE_OUTPUT));
+  };
+  before = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  made = callsSince(before);
+  check("503 then 429 on primary retry → falls back to backup → 200 model=backup (3 fetches)", res.status === 200 && res.json?.model === BACKUP && made.length === 3 && made[0].url === geminiUrl(PRIMARY) && made[1].url === geminiUrl(PRIMARY) && made[2].url === geminiUrl(BACKUP), `status ${res.status} model ${res.json?.model} calls ${made.map((x) => x.url).join(", ")}`);
+
+  // 9) 호출자가 model · fallbackModels 를 보내도 서버 고정 목록/모델을 못 바꿈
+  __resetModelCooldownForTests();
+  mockState.geminiHandler = ({ url }) =>
+    url === geminiUrl(PRIMARY) ? new Response("limited", { status: 429 }) : geminiText(JSON.stringify(CARE_OUTPUT));
+  before = calls.gemini.length;
+  res = await call("/v1/care/diagnose", {
+    method: "POST",
+    token,
+    body: { ...CARE_BODY, model: "gemini-3.1-pro", fallbackModels: ["gemini-3.1-pro", "evil-paid-model"] },
+  });
+  made = callsSince(before);
+  check("caller cannot control fallback model/list → still primary then server-fixed gemini-3.1-flash-lite", res.status === 200 && res.json?.model === BACKUP && made.length === 2 && made.every((x) => x.url === geminiUrl(PRIMARY) || x.url === geminiUrl(BACKUP)), made.map((x) => x.url).join(", "));
+
+  // 10) KV 일일 한도: 429→백업 성공은 1회분으로 카운트, 둘 다 429 실패는 카운트 안 됨
+  resetMocks();
+  putDoc("uid_all", { app: "ALL", aiPass: true, adminBadge: true, vipExpiresAt: null });
+  const kv = new MockKV();
+  const envKv = baseEnv({ AI_USAGE_KV: kv, DAILY_LIMIT_PER_UID: "3", GLOBAL_DAILY_LIMIT: "10" });
+  mockState.geminiHandler = ({ url }) =>
+    url === geminiUrl(PRIMARY) ? new Response("limited", { status: 429 }) : geminiText(JSON.stringify(CARE_OUTPUT));
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: envKv });
+  check("KV: 429→backup success counts once (remainingToday 2, uid counter 1)", res.status === 200 && res.json?.model === BACKUP && res.json?.remainingToday === 2 && kv.store.get(`quota:${kstDay()}:uid:uid_all`) === "1", `status ${res.status} remaining ${res.json?.remainingToday}`);
+  __resetModelCooldownForTests();
+  const kvFail = new MockKV();
+  mockState.geminiHandler = () => new Response("limited", { status: 429 });
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY, env: baseEnv({ AI_USAGE_KV: kvFail, DAILY_LIMIT_PER_UID: "3" }) });
+  check("KV: both 429 → 429 and quota NOT incremented", res.status === 429 && kvFail.store.size === 0, JSON.stringify([...kvFail.store.entries()]));
+
+  // 11) 다른 앱 엔드포인트(PulseLingo)에서도 동일하게 우회 + 실제 모델 보고
+  __resetModelCooldownForTests();
+  mockState.geminiHandler = ({ url }) =>
+    url === geminiUrl(PRIMARY) ? new Response("limited", { status: 429 }) : geminiText(JSON.stringify(LINGO_OUTPUT));
+  res = await call("/v1/lingo/translate", { method: "POST", token, body: LINGO_BODY });
+  check("lingo: primary 429 → backup answers 200 with model=gemini-3.1-flash-lite & translation intact", res.status === 200 && res.json?.model === BACKUP && res.json?.translation === LINGO_OUTPUT.translation, `status ${res.status} model ${res.json?.model}`);
+
+  // 12) 소스 상수 · 서버 고정 허용 목록 확인
+  const srcText = fs.readFileSync(path.join(ROOT, "src", "index.js"), "utf8");
+  check("source: FALLBACK_MODELS frozen allowlist = [gemini-3.1-flash-lite]", srcText.includes('FALLBACK_MODELS = Object.freeze(["gemini-3.1-flash-lite"])'));
+  check("source: MODEL_COOLDOWN_MS = 25 * 1000 constant", srcText.includes("MODEL_COOLDOWN_MS = 25 * 1000"));
+  check("source: modelCooldownUntilMs Map + test reset export", srcText.includes("const modelCooldownUntilMs = new Map()") && srcText.includes("export function __resetModelCooldownForTests()"));
+
+  // 13) /health 는 fallbackModels 와 model 을 함께 노출 (비밀 없음)
+  resetMocks();
+  const health = await call("/health");
+  check("/health: 200 with model=gemini-3.5-flash-lite and fallbackModels=[gemini-3.1-flash-lite]", health.status === 200 && health.json?.model === PRIMARY && JSON.stringify(health.json?.fallbackModels) === JSON.stringify([BACKUP]) && !health.text.includes(TEST_API_KEY));
+
+  __resetModelCooldownForTests();
+  check("unexpected fetch never happened during fallback tests", mockState.unexpectedRequests.length === 0, mockState.unexpectedRequests.join(", "));
 });
 
 // ═════════════════════════════════════════════════════════════════════════════

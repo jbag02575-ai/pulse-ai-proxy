@@ -77,8 +77,10 @@ Gemini API 키는 **Cloudflare Worker Secret 에만** 숨어 있고, 앱(APK)에
 2. 아래처럼 보이면 성공:
 
 ```json
-{"ok":true,"service":"pulse-ai-proxy","apps":["PulseCare","PulseLingo","PulseMiles"],"model":"gemini-3.5-flash-lite","kvQuota":false}
+{"ok":true,"service":"pulse-ai-proxy","apps":["PulseCare","PulseLingo","PulseMiles"],"model":"gemini-3.5-flash-lite","fallbackModels":["gemini-3.1-flash-lite"],"kvQuota":false}
 ```
+
+> 무료 등급 한도(HTTP 429)에 걸리면 서버가 **무료 백업 모델 `gemini-3.1-flash-lite`** 로 자동 우회해요(둘 다 무료 Flash-Lite · 추가 비용 0). 429 난 모델은 25초 동안 쉬었다가 다시 시도해요. 응답의 `model` 값은 실제로 답한 모델을 정확히 알려줘요.
 
 3. 이 주소를 **피클 채팅에 그대로 붙여넣기**:
    `https://pulse-ai-proxy.<내 서브도메인>.workers.dev`

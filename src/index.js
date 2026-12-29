@@ -13,6 +13,10 @@
  *          앱(APK) · Git · HTTP 응답 · 로그 어디에도 노출하지 않는다. (Zero-BYOK)
  * · 프롬프트: 시스템 프롬프트는 전부 서버 고정. 호출자가 systemPrompt · model · url ·
  *          tools 같은 필드를 보내도 절대 읽지 않는다(무시). 본문 값은 "데이터"로만 사용.
+ * · 무료 백업 모델: 기본 모델이 HTTP 429 를 반환하면 서버 고정 무료 백업 모델
+ *          (gemini-3.1-flash-lite)로 즉시 우회한다. 429 난 모델은 isolate 메모리에서 25초
+ *          쿨다운해 같은 분 동안 매 줄마다 실패 왕복을 반복하지 않는다. 백업 목록은 서버
+ *          상수로만 고정되며 호출자 입력으로 바꿀 수 없다(전부 무료 Flash-Lite · 유료 승격 0).
  * · Clean Filter: 추적 스크립트·제휴/추천 링크·하드코딩 비밀 0건.
  *
  * 환경 변수 (wrangler.toml [vars] 또는 Cloudflare Dashboard → Variables)
@@ -39,6 +43,48 @@ const APPS = Object.freeze(["PulseCare", "PulseLingo", "PulseMiles"]);
 
 const DEFAULT_PROJECT_ID = "pulsecare-db8a5";
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
+
+// 무료 등급 백업 모델 — 엄격한 서버 고정 허용 목록(호출자가 절대 제어 불가 · 전부 무료 Flash-Lite · 유료 모델 승격 금지)
+const FALLBACK_MODELS = Object.freeze(["gemini-3.1-flash-lite"]);
+// 429 난 모델의 isolate 메모리 쿨다운(25초) — 실시간 자막 한 줄마다 실패 왕복을 반복하지 않기 위함
+const MODEL_COOLDOWN_MS = 25 * 1000;
+const modelCooldownUntilMs = new Map();
+
+/** 테스트 전용: isolate 메모리 모델 쿨다운 비우기 */
+export function __resetModelCooldownForTests() {
+  modelCooldownUntilMs.clear();
+}
+
+function isModelCoolingDown(model, nowMs) {
+  const until = modelCooldownUntilMs.get(model);
+  if (!Number.isFinite(until)) return false;
+  if (nowMs >= until) {
+    modelCooldownUntilMs.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function markModelCooledDown(model, nowMs) {
+  // 만료된 옛 항목 정리 후 25초 쿨다운 기록
+  for (const [m, until] of modelCooldownUntilMs) {
+    if (nowMs >= until) modelCooldownUntilMs.delete(m);
+  }
+  modelCooldownUntilMs.set(model, nowMs + MODEL_COOLDOWN_MS);
+}
+
+/**
+ * 시도 순서: [primary, ...FALLBACK_MODELS] 중 쿨다운이 아닌 모델만 앞에 둔다.
+ * 전부 쿨다운이면 영구 잠금을 피하기 위해 primary 한 번만 시도한다.
+ */
+function getModelAttemptOrder(primaryModel, nowMs) {
+  const ordered = [primaryModel];
+  for (const m of FALLBACK_MODELS) {
+    if (!ordered.includes(m)) ordered.push(m);
+  }
+  const ready = ordered.filter((m) => !isModelCoolingDown(m, nowMs));
+  return ready.length > 0 ? ready : [primaryModel];
+}
 
 const DEFAULT_DAILY_LIMIT_PER_UID = 30;
 const DEFAULT_GLOBAL_DAILY_LIMIT = 2000;
@@ -1000,8 +1046,7 @@ function waitForRetry(ms, signal) {
   });
 }
 
-async function callGemini(apiKey, model, system, user, temperature, maxOutputTokens) {
-  const endpoint = `${GEMINI_ENDPOINT}${encodeURIComponent(model)}:generateContent`;
+async function callGemini(apiKey, primaryModel, system, user, temperature, maxOutputTokens) {
   const cappedTokens = Math.min(
     Math.max(1, Math.floor(Number(maxOutputTokens) || DEFAULT_MAX_OUTPUT_TOKENS)),
     MAX_OUTPUT_TOKENS,
@@ -1018,7 +1063,10 @@ async function callGemini(apiKey, model, system, user, temperature, maxOutputTok
   };
   const requestBody = JSON.stringify(payload);
 
-  // 전체 시도(최초 + 재시도 1회)를 하나의 20초 마감으로 묶어 안전하게 제한한다.
+  // 쿨다운이 아닌 모델만 [primary, ...FALLBACK_MODELS] 순서로 시도한다.
+  const attemptModels = getModelAttemptOrder(primaryModel, Date.now());
+
+  // 전체 시도(모델 우회 + 재시도 1회)를 하나의 20초 마감으로 묶어 안전하게 제한한다.
   const controller = new AbortController();
   const timer = setTimeout(() => {
     try {
@@ -1029,66 +1077,79 @@ async function callGemini(apiKey, model, system, user, temperature, maxOutputTok
   }, UPSTREAM_TIMEOUT_MS);
 
   try {
-    for (let attempt = 1; attempt <= UPSTREAM_MAX_ATTEMPTS; attempt += 1) {
-      const isLastAttempt = attempt >= UPSTREAM_MAX_ATTEMPTS;
-      let res;
-      try {
-        res = await fetch(endpoint, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            accept: "application/json",
-            "x-goog-api-key": apiKey,
-          },
-          body: requestBody,
-          signal: controller.signal,
-        });
-      } catch (err) {
-        const aborted = controller.signal.aborted || err?.name === "AbortError";
-        console.error(`[pulse-ai-proxy] gemini fetch ${aborted ? "timeout" : "network_error"} (attempt ${attempt})`);
-        if (aborted) {
-          // 전체 마감 시간 초과 — 재시도하지 않는다.
-          return { ok: false, status: 504, code: "ai_timeout" };
-        }
-        if (!isLastAttempt) {
-          await waitForRetry(UPSTREAM_RETRY_BACKOFF_MS, controller.signal);
-          if (controller.signal.aborted) return { ok: false, status: 504, code: "ai_timeout" };
-          continue;
-        }
-        return { ok: false, status: 502, code: "ai_upstream_error", upstreamStatus: 0 };
-      }
+    for (let mi = 0; mi < attemptModels.length; mi += 1) {
+      const model = attemptModels[mi];
+      const endpoint = `${GEMINI_ENDPOINT}${encodeURIComponent(model)}:generateContent`;
+      const hasNextModel = mi < attemptModels.length - 1;
 
-      if (!res.ok) {
+      for (let attempt = 1; attempt <= UPSTREAM_MAX_ATTEMPTS; attempt += 1) {
+        const isLastAttempt = attempt >= UPSTREAM_MAX_ATTEMPTS;
+        let res;
         try {
-          await res.text(); // 원문 오류 본문은 절대 응답·로그로 내보내지 않는다
+          res = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json",
+              "x-goog-api-key": apiKey,
+            },
+            body: requestBody,
+            signal: controller.signal,
+          });
+        } catch (err) {
+          const aborted = controller.signal.aborted || err?.name === "AbortError";
+          console.error(`[pulse-ai-proxy] gemini fetch ${aborted ? "timeout" : "network_error"} (model ${model}, attempt ${attempt})`);
+          if (aborted) {
+            // 전체 마감 시간 초과 — 재시도하지 않는다.
+            return { ok: false, status: 504, code: "ai_timeout" };
+          }
+          if (!isLastAttempt) {
+            await waitForRetry(UPSTREAM_RETRY_BACKOFF_MS, controller.signal);
+            if (controller.signal.aborted) return { ok: false, status: 504, code: "ai_timeout" };
+            continue;
+          }
+          return { ok: false, status: 502, code: "ai_upstream_error", upstreamStatus: 0 };
+        }
+
+        if (!res.ok) {
+          try {
+            await res.text(); // 원문 오류 본문은 절대 응답·로그로 내보내지 않는다
+          } catch {
+            /* drain */
+          }
+          console.error(`[pulse-ai-proxy] gemini http ${res.status} (model ${model}, attempt ${attempt})`);
+          if (res.status === 429) {
+            // 무료 등급 한도 초과 — 이 모델을 25초 쿨다운하고 다음(백업) 모델로 즉시 우회한다.
+            markModelCooledDown(model, Date.now());
+            if (hasNextModel) break;
+            return { ok: false, status: 429, code: "ai_rate_limited" };
+          }
+          if (res.status === 401 || res.status === 403) {
+            return { ok: false, status: 503, code: "ai_not_configured" };
+          }
+          // 500·502·503·504 같은 일시적 장애만 1회 자동 재시도 (400·404 등은 재시도 안 함)
+          if (TRANSIENT_UPSTREAM_STATUSES.includes(res.status) && !isLastAttempt) {
+            await waitForRetry(UPSTREAM_RETRY_BACKOFF_MS, controller.signal);
+            if (controller.signal.aborted) return { ok: false, status: 504, code: "ai_timeout" };
+            continue;
+          }
+          return { ok: false, status: 502, code: "ai_upstream_error", upstreamStatus: res.status };
+        }
+
+        let data;
+        try {
+          data = await res.json();
         } catch {
-          /* drain */
-        }
-        console.error(`[pulse-ai-proxy] gemini http ${res.status} (attempt ${attempt})`);
-        if (res.status === 429) return { ok: false, status: 429, code: "ai_rate_limited" };
-        if (res.status === 401 || res.status === 403) {
-          return { ok: false, status: 503, code: "ai_not_configured" };
-        }
-        // 500·502·503·504 같은 일시적 장애만 1회 자동 재시도 (400·404 등은 재시도 안 함)
-        if (TRANSIENT_UPSTREAM_STATUSES.includes(res.status) && !isLastAttempt) {
-          await waitForRetry(UPSTREAM_RETRY_BACKOFF_MS, controller.signal);
           if (controller.signal.aborted) return { ok: false, status: 504, code: "ai_timeout" };
-          continue;
+          return { ok: false, status: 502, code: "ai_bad_response" };
         }
-        return { ok: false, status: 502, code: "ai_upstream_error", upstreamStatus: res.status };
-      }
 
-      let data;
-      try {
-        data = await res.json();
-      } catch {
-        if (controller.signal.aborted) return { ok: false, status: 504, code: "ai_timeout" };
-        return { ok: false, status: 502, code: "ai_bad_response" };
+        const text = extractGeminiText(data);
+        if (!text) return { ok: false, status: 502, code: "ai_bad_response" };
+        // 실제로 응답한 모델을 보고하고, 쿨다운 중이었던 모델이 살아났으면 쿨다운을 푼다.
+        if (modelCooldownUntilMs.has(model)) modelCooldownUntilMs.delete(model);
+        return { ok: true, text, model };
       }
-
-      const text = extractGeminiText(data);
-      if (!text) return { ok: false, status: 502, code: "ai_bad_response" };
-      return { ok: true, text };
     }
     return { ok: false, status: 502, code: "ai_upstream_error", upstreamStatus: 0 };
   } finally {
@@ -1497,6 +1558,8 @@ async function handleAiEndpoint(request, env, targetApp, buildPlan) {
     if (!generated.ok) {
       return fail(generated.status, generated.code, upstreamMessage(generated.code, generated.upstreamStatus));
     }
+    // 응답에 실제로 답한 모델(기본 또는 무료 백업)을 정확히 보고한다.
+    const usedModel = generated.model || model;
 
     const parsed = parseJsonLoose(generated.text);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -1514,7 +1577,7 @@ async function handleAiEndpoint(request, env, targetApp, buildPlan) {
       remainingToday = Math.max(0, quota.dailyLimit - usedAfter);
     }
 
-    return json({ ok: true, app: targetApp, model, ...output, remainingToday });
+    return json({ ok: true, app: targetApp, model: usedModel, ...output, remainingToday });
   } catch (err) {
     if (err instanceof HttpError) return err.toResponse();
     console.error(`[pulse-ai-proxy] ${targetApp} unexpected error: ${err?.name || "Error"}`);
@@ -1616,6 +1679,7 @@ async function route(request, env, url) {
       service: SERVICE,
       apps: APPS.slice(),
       model: getModel(env),
+      fallbackModels: FALLBACK_MODELS.slice(),
       kvQuota: hasKv(env),
     });
   }
