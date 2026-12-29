@@ -888,31 +888,94 @@ await group("5. PulseCare — /v1/care/diagnose", async () => {
   res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
   check("empty JSON object from Gemini → 502 ai_bad_response", res.status === 502 && res.json?.code === "ai_bad_response");
 
-  // upstream errors never leak body / key
+  // upstream errors never leak body / key + 자동 재시도(일시적 장애 1회 · 600ms 백오프) + 안전한 상태 힌트
+  const UPSTREAM_MSG = "AI 서버가 응답하지 못했어요. 잠시 후 다시 시도해 주세요.";
+  let gBefore = calls.gemini.length;
+
+  // 500 → 자동 재시도 1회 → 500: 최종 2회 시도 · 502 ai_upstream_error (HTTP 500)
   mockState.geminiHandler = () => new Response("UPSTREAM_SECRET_DETAIL_" + TEST_API_KEY, { status: 500 });
+  gBefore = calls.gemini.length;
   res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
-  check("Gemini 500 → 502 ai_upstream_error", res.status === 502 && res.json?.code === "ai_upstream_error");
+  check("Gemini 500 → retry 1회 → 502 ai_upstream_error (HTTP 500)", res.status === 502 && res.json?.code === "ai_upstream_error" && res.json?.message === `${UPSTREAM_MSG} (HTTP 500)` && calls.gemini.length - gBefore === 2, `status ${res.status} msg ${res.json?.message} calls ${calls.gemini.length - gBefore}`);
   check("Gemini error body/key never leaked to client", !res.text.includes("UPSTREAM_SECRET_DETAIL") && !res.text.includes(TEST_API_KEY));
 
+  // 503 → 재시도 → 200 성공
+  let attempts503 = 0;
+  mockState.geminiHandler = () => {
+    attempts503 += 1;
+    return attempts503 === 1
+      ? new Response("UPSTREAM_TEMP_BODY_" + TEST_API_KEY, { status: 503 })
+      : geminiText(JSON.stringify(CARE_OUTPUT));
+  };
+  gBefore = calls.gemini.length;
+  const retryStart = Date.now();
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  const retryElapsed = Date.now() - retryStart;
+  check("Gemini 503 → retry 1회 → 200 성공", res.status === 200 && res.json?.ok === true && calls.gemini.length - gBefore === 2, `status ${res.status} calls ${calls.gemini.length - gBefore}`);
+  check("재시도 백오프 ≈ 600ms (≥ 550ms)", retryElapsed >= 550, `${retryElapsed}ms`);
+  check("재시도 성공 응답에 1차 오류 원문/키 없음", !res.text.includes("UPSTREAM_TEMP_BODY") && !res.text.includes(TEST_API_KEY));
+
+  // 503 → 재시도 → 503: 최종 2회 시도 · ai_upstream_error (HTTP 503) · 원문 미노출
+  mockState.geminiHandler = () => new Response("UPSTREAM_SECRET_503_BODY_" + TEST_API_KEY, { status: 503 });
+  gBefore = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("Gemini 503 → retry → 503: 502 ai_upstream_error (HTTP 503)", res.status === 502 && res.json?.code === "ai_upstream_error" && res.json?.message === `${UPSTREAM_MSG} (HTTP 503)` && calls.gemini.length - gBefore === 2, `status ${res.status} msg ${res.json?.message} calls ${calls.gemini.length - gBefore}`);
+  check("503 원문 본문/키 never leaked to client", !res.text.includes("UPSTREAM_SECRET_503_BODY") && !res.text.includes(TEST_API_KEY));
+
+  // 502 · 504 도 일시적 장애 → 1회 재시도
+  for (const st of [502, 504]) {
+    mockState.geminiHandler = () => new Response(`upstream ${st} secret body`, { status: st });
+    gBefore = calls.gemini.length;
+    res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+    check(`Gemini ${st} → retry 1회 → 502 ai_upstream_error (HTTP ${st})`, res.status === 502 && res.json?.code === "ai_upstream_error" && res.json?.message === `${UPSTREAM_MSG} (HTTP ${st})` && calls.gemini.length - gBefore === 2, `status ${res.status} msg ${res.json?.message} calls ${calls.gemini.length - gBefore}`);
+  }
+
+  // 400 → 재시도 없음(1회) → ai_upstream_error (HTTP 400)
+  mockState.geminiHandler = () => new Response("UPSTREAM_BAD_REQUEST_BODY_" + TEST_API_KEY, { status: 400 });
+  gBefore = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("Gemini 400 → NO retry(1회) · 502 ai_upstream_error (HTTP 400)", res.status === 502 && res.json?.code === "ai_upstream_error" && res.json?.message === `${UPSTREAM_MSG} (HTTP 400)` && calls.gemini.length - gBefore === 1, `status ${res.status} msg ${res.json?.message} calls ${calls.gemini.length - gBefore}`);
+  check("400 원문 본문/키 never leaked to client", !res.text.includes("UPSTREAM_BAD_REQUEST_BODY") && !res.text.includes(TEST_API_KEY));
+
+  // 429 → 재시도 없음 → ai_rate_limited
   mockState.geminiHandler = () => new Response("rate limited", { status: 429 });
+  gBefore = calls.gemini.length;
   res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
-  check("Gemini 429 → 429 ai_rate_limited", res.status === 429 && res.json?.code === "ai_rate_limited");
+  check("Gemini 429 → NO retry(1회) · 429 ai_rate_limited", res.status === 429 && res.json?.code === "ai_rate_limited" && calls.gemini.length - gBefore === 1, `status ${res.status} calls ${calls.gemini.length - gBefore}`);
 
-  mockState.geminiHandler = () => new Response("bad key", { status: 401 });
-  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
-  check("Gemini 401 (bad server key) → 503 ai_not_configured", res.status === 503 && res.json?.code === "ai_not_configured");
+  // 401/403 → 재시도 없음 → ai_not_configured
+  for (const st of [401, 403]) {
+    mockState.geminiHandler = () => new Response("bad key", { status: st });
+    gBefore = calls.gemini.length;
+    res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+    check(`Gemini ${st} (bad server key) → NO retry(1회) · 503 ai_not_configured`, res.status === 503 && res.json?.code === "ai_not_configured" && calls.gemini.length - gBefore === 1, `status ${res.status} calls ${calls.gemini.length - gBefore}`);
+  }
 
+  // abort/timeout → 재시도 없음 → ai_timeout
   mockState.geminiHandler = () => {
     throw new DOMException("The operation was aborted.", "AbortError");
   };
+  gBefore = calls.gemini.length;
   res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
-  check("Gemini abort/timeout → 504 ai_timeout", res.status === 504 && res.json?.code === "ai_timeout");
+  check("Gemini abort/timeout → NO retry(1회) · 504 ai_timeout", res.status === 504 && res.json?.code === "ai_timeout" && calls.gemini.length - gBefore === 1, `status ${res.status} calls ${calls.gemini.length - gBefore}`);
+
+  // network_error → 1회 재시도(1차 실패 → 2차 성공) / 계속 실패하면 (network)
+  let netAttempts = 0;
+  mockState.geminiHandler = () => {
+    netAttempts += 1;
+    if (netAttempts === 1) throw new TypeError("fetch failed");
+    return geminiText(JSON.stringify(CARE_OUTPUT));
+  };
+  gBefore = calls.gemini.length;
+  res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
+  check("Gemini network_error → retry 1회 → 200 성공", res.status === 200 && res.json?.ok === true && calls.gemini.length - gBefore === 2, `status ${res.status} calls ${calls.gemini.length - gBefore}`);
 
   mockState.geminiHandler = () => {
     throw new TypeError("fetch failed");
   };
+  gBefore = calls.gemini.length;
   res = await call("/v1/care/diagnose", { method: "POST", token, body: CARE_BODY });
-  check("Gemini network error → 502 ai_upstream_error", res.status === 502 && res.json?.code === "ai_upstream_error");
+  check("Gemini network error ×2 → 502 ai_upstream_error (network)", res.status === 502 && res.json?.code === "ai_upstream_error" && res.json?.message === `${UPSTREAM_MSG} (network)` && calls.gemini.length - gBefore === 2, `status ${res.status} msg ${res.json?.message} calls ${calls.gemini.length - gBefore}`);
 
   // missing GEMINI_API_KEY
   mockState.geminiHandler = () => geminiText(JSON.stringify(CARE_OUTPUT));

@@ -49,7 +49,10 @@ const MAX_BODY_BYTES = 32 * 1024; // 32 KB
 const MAX_INPUT_CHARS = 6000; // 필드별 최대 입력 글자 수
 const MAX_OUTPUT_TOKENS = 1024; // Gemini 출력 토큰 상한 (절대 초과 불가)
 const DEFAULT_MAX_OUTPUT_TOKENS = 1024;
-const UPSTREAM_TIMEOUT_MS = 20 * 1000; // 20초
+const UPSTREAM_TIMEOUT_MS = 20 * 1000; // 20초 (재시도를 포함한 전체 마감 시간)
+const UPSTREAM_RETRY_BACKOFF_MS = 600; // 일시적 장애 1회 자동 재시도 전 대기
+const UPSTREAM_MAX_ATTEMPTS = 2; // 최초 1회 + 자동 재시도 1회
+const TRANSIENT_UPSTREAM_STATUSES = Object.freeze([500, 502, 503, 504]);
 const CLOCK_SKEW_SEC = 300; // iat 미래 허용 오차 5분
 
 const JWKS_URL =
@@ -895,7 +898,16 @@ function asStringArray(value, maxItems, maxLen) {
   return out;
 }
 
-function upstreamMessage(code) {
+function upstreamMessage(code, upstreamStatus) {
+  // 안전한 숫자 상태 힌트만 노출한다 — 원문 본문·비밀·키 조각은 절대 넣지 않는다.
+  if (code === "ai_upstream_error" && Number.isInteger(upstreamStatus)) {
+    if (upstreamStatus >= 400) {
+      return `AI 서버가 응답하지 못했어요. 잠시 후 다시 시도해 주세요. (HTTP ${upstreamStatus})`;
+    }
+    if (upstreamStatus === 0) {
+      return "AI 서버가 응답하지 못했어요. 잠시 후 다시 시도해 주세요. (network)";
+    }
+  }
   switch (code) {
     case "ai_timeout":
       return "AI 응답이 늦어 시간이 초과됐어요. 잠시 후 다시 시도해 주세요.";
@@ -908,6 +920,26 @@ function upstreamMessage(code) {
     default:
       return "AI 서버가 응답하지 못했어요. 잠시 후 다시 시도해 주세요.";
   }
+}
+
+/** 전체 마감(AbortController) 안에서만 기다리는 600ms 백오프 */
+function waitForRetry(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(id);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const id = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
 }
 
 async function callGemini(apiKey, model, system, user, temperature, maxOutputTokens) {
@@ -926,7 +958,9 @@ async function callGemini(apiKey, model, system, user, temperature, maxOutputTok
       responseMimeType: "application/json",
     },
   };
+  const requestBody = JSON.stringify(payload);
 
+  // 전체 시도(최초 + 재시도 1회)를 하나의 20초 마감으로 묶어 안전하게 제한한다.
   const controller = new AbortController();
   const timer = setTimeout(() => {
     try {
@@ -937,51 +971,68 @@ async function callGemini(apiKey, model, system, user, temperature, maxOutputTok
   }, UPSTREAM_TIMEOUT_MS);
 
   try {
-    let res;
-    try {
-      res = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          "x-goog-api-key": apiKey,
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-    } catch (err) {
-      const aborted = controller.signal.aborted || err?.name === "AbortError";
-      console.error(`[pulse-ai-proxy] gemini fetch ${aborted ? "timeout" : "network_error"}`);
-      return aborted
-        ? { ok: false, status: 504, code: "ai_timeout" }
-        : { ok: false, status: 502, code: "ai_upstream_error" };
-    }
-
-    if (!res.ok) {
+    for (let attempt = 1; attempt <= UPSTREAM_MAX_ATTEMPTS; attempt += 1) {
+      const isLastAttempt = attempt >= UPSTREAM_MAX_ATTEMPTS;
+      let res;
       try {
-        await res.text(); // 원문 오류 본문은 절대 응답·로그로 내보내지 않는다
+        res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: requestBody,
+          signal: controller.signal,
+        });
+      } catch (err) {
+        const aborted = controller.signal.aborted || err?.name === "AbortError";
+        console.error(`[pulse-ai-proxy] gemini fetch ${aborted ? "timeout" : "network_error"} (attempt ${attempt})`);
+        if (aborted) {
+          // 전체 마감 시간 초과 — 재시도하지 않는다.
+          return { ok: false, status: 504, code: "ai_timeout" };
+        }
+        if (!isLastAttempt) {
+          await waitForRetry(UPSTREAM_RETRY_BACKOFF_MS, controller.signal);
+          if (controller.signal.aborted) return { ok: false, status: 504, code: "ai_timeout" };
+          continue;
+        }
+        return { ok: false, status: 502, code: "ai_upstream_error", upstreamStatus: 0 };
+      }
+
+      if (!res.ok) {
+        try {
+          await res.text(); // 원문 오류 본문은 절대 응답·로그로 내보내지 않는다
+        } catch {
+          /* drain */
+        }
+        console.error(`[pulse-ai-proxy] gemini http ${res.status} (attempt ${attempt})`);
+        if (res.status === 429) return { ok: false, status: 429, code: "ai_rate_limited" };
+        if (res.status === 401 || res.status === 403) {
+          return { ok: false, status: 503, code: "ai_not_configured" };
+        }
+        // 500·502·503·504 같은 일시적 장애만 1회 자동 재시도 (400·404 등은 재시도 안 함)
+        if (TRANSIENT_UPSTREAM_STATUSES.includes(res.status) && !isLastAttempt) {
+          await waitForRetry(UPSTREAM_RETRY_BACKOFF_MS, controller.signal);
+          if (controller.signal.aborted) return { ok: false, status: 504, code: "ai_timeout" };
+          continue;
+        }
+        return { ok: false, status: 502, code: "ai_upstream_error", upstreamStatus: res.status };
+      }
+
+      let data;
+      try {
+        data = await res.json();
       } catch {
-        /* drain */
+        if (controller.signal.aborted) return { ok: false, status: 504, code: "ai_timeout" };
+        return { ok: false, status: 502, code: "ai_bad_response" };
       }
-      console.error(`[pulse-ai-proxy] gemini http ${res.status}`);
-      if (res.status === 429) return { ok: false, status: 429, code: "ai_rate_limited" };
-      if (res.status === 401 || res.status === 403) {
-        return { ok: false, status: 503, code: "ai_not_configured" };
-      }
-      return { ok: false, status: 502, code: "ai_upstream_error" };
-    }
 
-    let data;
-    try {
-      data = await res.json();
-    } catch {
-      if (controller.signal.aborted) return { ok: false, status: 504, code: "ai_timeout" };
-      return { ok: false, status: 502, code: "ai_bad_response" };
+      const text = extractGeminiText(data);
+      if (!text) return { ok: false, status: 502, code: "ai_bad_response" };
+      return { ok: true, text };
     }
-
-    const text = extractGeminiText(data);
-    if (!text) return { ok: false, status: 502, code: "ai_bad_response" };
-    return { ok: true, text };
+    return { ok: false, status: 502, code: "ai_upstream_error", upstreamStatus: 0 };
   } finally {
     clearTimeout(timer);
   }
@@ -1360,7 +1411,7 @@ async function handleAiEndpoint(request, env, targetApp, buildPlan) {
       plan.maxOutputTokens,
     );
     if (!generated.ok) {
-      return fail(generated.status, generated.code, upstreamMessage(generated.code));
+      return fail(generated.status, generated.code, upstreamMessage(generated.code, generated.upstreamStatus));
     }
 
     const parsed = parseJsonLoose(generated.text);
