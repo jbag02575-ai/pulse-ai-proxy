@@ -1,10 +1,10 @@
 # ⚡ Pulse 공용 AI 서버 — 폰만으로 5분 배포 가이드
 
-PulseCare · PulseLingo · PulseMiles **세 앱이 함께 쓰는 AI 서버**예요.
+PulseCare · PulseLingo · PulseMiles · PulseRecover **네 앱이 함께 쓰는 AI 서버**예요.
 Gemini API 키는 **Cloudflare Worker Secret 에만** 숨어 있고, 앱(APK)에는 절대 들어가지 않아요.
 
 > 지금은 **배포 전 로컬 완성본**이에요. 아래 1~4단계만 폰에서 따라 하면 주소가 하나 나오고,
-> 그 주소를 피클 채팅에 붙여 주면 세 앱에 연결돼요.
+> 그 주소를 피클 채팅에 붙여 주면 네 앱에 연결돼요.
 
 ---
 
@@ -77,14 +77,15 @@ Gemini API 키는 **Cloudflare Worker Secret 에만** 숨어 있고, 앱(APK)에
 2. 아래처럼 보이면 성공:
 
 ```json
-{"ok":true,"service":"pulse-ai-proxy","apps":["PulseCare","PulseLingo","PulseMiles"],"model":"gemini-3.5-flash-lite","fallbackModels":["gemini-3.1-flash-lite"],"kvQuota":false}
+{"ok":true,"service":"pulse-ai-proxy","apps":["PulseCare","PulseLingo","PulseMiles","PulseRecover"],"model":"gemini-3.5-flash-lite","fallbackModels":["gemini-3.1-flash-lite"],"kvQuota":false}
 ```
 
 > 무료 등급 한도(HTTP 429)에 걸리면 서버가 **무료 백업 모델 `gemini-3.1-flash-lite`** 로 자동 우회해요(둘 다 무료 Flash-Lite · 추가 비용 0). 429 난 모델은 25초 동안 쉬었다가 다시 시도해요. 응답의 `model` 값은 실제로 답한 모델을 정확히 알려줘요.
 
 3. 이 주소를 **피클 채팅에 그대로 붙여넣기**:
    `https://pulse-ai-proxy.<내 서브도메인>.workers.dev`
-4. 피클이 세 앱(PulseCare · PulseLingo · PulseMiles)에 `AI_PROXY_URL` 로 연결해 줘요.
+4. 피클이 네 앱(PulseCare · PulseLingo · PulseMiles · PulseRecover)에 `AI_PROXY_URL` 로 연결해 줘요.
+   - PulseRecover AI 는 `POST /v1/recover/advisor` 로 **텍스트 설명·개수 같은 메타데이터만** 보내요(사진·영상 원본·바이트는 서버로 보내지 않고, 그런 필드가 오면 서버가 거절해요).
 
 > `/health` 응답에는 키·비밀번호 같은 건 하나도 안 나와요.
 
@@ -117,6 +118,6 @@ Gemini API 키는 **Cloudflare Worker Secret 에만** 숨어 있고, 앱(APK)에
 ## 🔐 보안 메모
 
 - `GEMINI_API_KEY` 는 **절대** 앱 코드·APK·Git·채팅에 붙이지 않기 — Cloudflare Secret 에만 있어요.
-- 세 앱은 Firebase 로그인 토큰을 보내고, 서버가 `admin_vip/{uid}` 의 `aiPass`·`adminBadge`·`app`·`vipExpiresAt` 을 직접 확인한 뒤에만 Gemini 를 호출해요.
+- 네 앱은 Firebase 로그인 토큰을 보내고, 서버가 `admin_vip/{uid}` 의 `aiPass`·`adminBadge`·`app`·`vipExpiresAt` 을 직접 확인한 뒤에만 Gemini 를 호출해요.
 - AI 패스는 한 앱 전용(`PulseCare` 등)이거나 전체(`ALL`)로 줄 수 있어요.
 - 추적 스크립트·제휴 링크·하드코딩 비밀 0건.
